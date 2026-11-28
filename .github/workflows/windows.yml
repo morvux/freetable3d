@@ -1,6 +1,6 @@
 # Construit l'installateur Windows de FreeTable3D sur GitHub, depuis les sources du dépôt.
 # Déclenchement : à la main (onglet Actions > « Installateur Windows » > Run workflow)
-# ou en poussant une étiquette de version (v0.1.5, ...).
+# ou en poussant une étiquette de version (v0.1.6, ...).
 # Le résultat est disponible en « Artifacts » de l'exécution.
 name: Installateur Windows
 
