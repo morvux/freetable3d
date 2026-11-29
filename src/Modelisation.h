@@ -43,6 +43,9 @@ TopoDS_Shape transformer(const TopoDS_Shape& forme,
 bool reperFacePlane(const TopoDS_Shape& forme, gp_Pnt& point, gp_Vec& normaleSortante);
 bool estFacePlane(const TopoDS_Shape& forme);
 
+// Message de diagnostic horodaté (actif si FREETABLE3D_DEBUG_ETIREMENT est définie).
+void journalEtirement(const char* etape, const char* detail);
+
 // « Presser-tirer » : déplace une face plane le long de sa normale.
 // distance > 0 : la pièce s'allonge vers l'extérieur ; distance < 0 : la face rentre
 // dans la pièce. Retourne la forme inchangée si l'opération échoue.
@@ -51,9 +54,11 @@ bool estFacePlane(const TopoDS_Shape& forme);
 // qu'une pièce complexe ou aux faces presque confondues ne fige le logiciel ; la forme est alors
 // retournée inchangée et *interrompu (si fourni) vaut true.
 // annulation (facultatif) : si elle passe à true (depuis un autre fil), l'opération est abandonnée.
+// apercu : résultat rapide pour l'affichage en direct (ni fusion des faces coplanaires, ni
+// vérification) ; la valeur définitive se calcule avec apercu = false.
 TopoDS_Shape etirerFace(const TopoDS_Shape& forme, const TopoDS_Shape& face, double distance,
                         double delaiMaxSec = 0.0, bool* interrompu = nullptr,
-                        const std::atomic<bool>* annulation = nullptr);
+                        const std::atomic<bool>* annulation = nullptr, bool apercu = false);
 
 // Descend ou remonte la forme pour que son point le plus bas soit exactement à Z = 0
 // (sur le plateau d'impression).

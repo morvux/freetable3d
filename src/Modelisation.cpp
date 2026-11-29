@@ -29,7 +29,16 @@
 #include <ShapeFix_Shape.hxx>
 #include <Message_ProgressIndicator.hxx>
 #include <Message_ProgressRange.hxx>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <memory>
+#include <BRepBuilderAPI_Copy.hxx>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <BOPAlgo_GlueEnum.hxx>
+#include <GProp_GProps.hxx>
 #include <BRepFilletAPI_MakeChamfer.hxx>
 #include <BRepFilletAPI_MakeFillet.hxx>
 #include <Standard_Failure.hxx>
@@ -292,6 +301,19 @@ bool estFacePlane(const TopoDS_Shape& forme)
     return reperFacePlane(forme, point, normale);
 }
 
+// Messages de diagnostic (sortie d'erreur) si FREETABLE3D_DEBUG_ETIREMENT est définie,
+// avec l'heure en millisecondes depuis le premier message.
+void journalEtirement(const char* etape, const char* detail)
+{
+    static const bool actif = std::getenv("FREETABLE3D_DEBUG_ETIREMENT") != nullptr;
+    if (!actif)
+        return;
+    static const auto t0 = std::chrono::steady_clock::now();
+    const long ms = static_cast<long>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+    std::fprintf(stderr, "[etirement %8ld ms] %s : %s\n", ms, etape, detail);
+}
+
 namespace
 {
 
@@ -329,7 +351,8 @@ private:
 } // namespace
 
 TopoDS_Shape etirerFace(const TopoDS_Shape& forme, const TopoDS_Shape& face, double distance,
-                        double delaiMaxSec, bool* interrompu, const std::atomic<bool>* annulation)
+                        double delaiMaxSec, bool* interrompu, const std::atomic<bool>* annulation,
+                        bool apercu)
 {
     if (interrompu)
         *interrompu = false;
@@ -350,18 +373,58 @@ TopoDS_Shape etirerFace(const TopoDS_Shape& forme, const TopoDS_Shape& face, dou
     // Les pièces importées ont souvent des faces décalées de quelques 1e-7 mm : une petite
     // tolérance floue évite les cas où l'opération s'éternise ou échoue.
     Handle(ArretSurDelai) arret;
-    Message_ProgressRange progression;
     if (delaiMaxSec > 0.0 || annulation)
     {
         arret = new ArretSurDelai(delaiMaxSec > 0.0 ? delaiMaxSec : 1e9, annulation);
-        progression = arret->Start();
     }
 
+    journalEtirement("debut", distance > 0.0 ? "etirement" : "rentree");
     constexpr double flou = 1e-6;
     TopoDS_Shape resultat;
     try
     {
         if (distance > 0.0)
+        {
+            // 1) Essai « collage » : en étirant vers l'extérieur, le prisme ne touche normalement la
+            // pièce que par la face de départ (commune aux deux). Ce mode est bien plus rapide et
+            // robuste que la fusion générale sur les faces tangentes aux arrondis, ou séparées de
+            // quelques centièmes de mm. On ne l'accepte que si le volume obtenu est exactement
+            // celui attendu (pièce + prisme) ; sinon on passe à la fusion générale.
+            try
+            {
+                BRepAlgoAPI_Fuse collage;
+                TopTools_ListOfShape arguments, outils;
+                arguments.Append(forme);
+                outils.Append(prisme.Shape());
+                collage.SetArguments(arguments);
+                collage.SetTools(outils);
+                collage.SetGlue(BOPAlgo_GlueShift);
+                collage.SetNonDestructive(Standard_True);
+                collage.Build(arret.IsNull() ? Message_ProgressRange() : arret->Start());
+                if (!arret.IsNull() && arret->depasse())
+                {
+                    if (interrompu)
+                        *interrompu = true;
+                    return forme;
+                }
+                if (collage.IsDone() && !collage.Shape().IsNull())
+                {
+                    GProp_GProps vForme, vPrisme, vResultat;
+                    BRepGProp::VolumeProperties(forme, vForme);
+                    BRepGProp::VolumeProperties(prisme.Shape(), vPrisme);
+                    BRepGProp::VolumeProperties(collage.Shape(), vResultat);
+                    const double attendu = std::abs(vForme.Mass()) + std::abs(vPrisme.Mass());
+                    if (attendu > 0.0 && std::abs(std::abs(vResultat.Mass()) - attendu) <= 1e-6 * attendu)
+                        resultat = collage.Shape();
+                }
+            }
+            catch (const Standard_Failure&)
+            {
+                resultat.Nullify();
+            }
+            journalEtirement("collage", resultat.IsNull() ? "refuse" : "accepte");
+        }
+        if (distance > 0.0 && resultat.IsNull())
         {
             BRepAlgoAPI_Fuse operation;
             TopTools_ListOfShape arguments, outils;
@@ -371,7 +434,7 @@ TopoDS_Shape etirerFace(const TopoDS_Shape& forme, const TopoDS_Shape& face, dou
             operation.SetTools(outils);
             operation.SetFuzzyValue(flou);
             operation.SetNonDestructive(Standard_True); // ne touche pas aux formes d'origine (autre fil)
-            operation.Build(progression);
+            operation.Build(arret.IsNull() ? Message_ProgressRange() : arret->Start());
             if (!arret.IsNull() && arret->depasse())
             {
                 if (interrompu)
@@ -382,7 +445,7 @@ TopoDS_Shape etirerFace(const TopoDS_Shape& forme, const TopoDS_Shape& face, dou
                 return forme;
             resultat = operation.Shape();
         }
-        else
+        else if (distance < 0.0)
         {
             BRepAlgoAPI_Cut operation;
             TopTools_ListOfShape arguments, outils;
@@ -392,7 +455,7 @@ TopoDS_Shape etirerFace(const TopoDS_Shape& forme, const TopoDS_Shape& face, dou
             operation.SetTools(outils);
             operation.SetFuzzyValue(flou);
             operation.SetNonDestructive(Standard_True); // ne touche pas aux formes d'origine (autre fil)
-            operation.Build(progression);
+            operation.Build(arret.IsNull() ? Message_ProgressRange() : arret->Start());
             if (!arret.IsNull() && arret->depasse())
             {
                 if (interrompu)
@@ -410,21 +473,84 @@ TopoDS_Shape etirerFace(const TopoDS_Shape& forme, const TopoDS_Shape& face, dou
     }
     if (resultat.IsNull())
         return forme;
+    if (apercu)
+    {
+        journalEtirement("apercu", "sans nettoyage");
+        return resultat;
+    }
 
     // Fusionne les faces coplanaires créées par l'opération : un cube étiré
     // reste un pavé à six faces.
+    journalEtirement("operation booleenne", "terminee");
     TopoDS_Shape final = resultat;
-    try
     {
-        ShapeUpgrade_UnifySameDomain nettoyage(resultat, true, true, true);
-        nettoyage.Build();
-        final = nettoyage.Shape();
-    }
-    catch (const Standard_Failure&)
-    {
-        final = resultat;
+        // Le nettoyage (UnifySameDomain) n'est pas interruptible et peut s'éterniser sur certaines
+        // pièces (faces tangentes, courbes B-spline). Il travaille donc dans un fil à part, sur une
+        // copie, et on ne l'attend que quelques secondes : au-delà, on garde le résultat de
+        // l'opération booléenne tel quel (valide, mais avec quelques faces coplanaires non fusionnées).
+        struct Nettoyage
+        {
+            TopoDS_Shape entree, sortie;
+            bool fini = false;
+            std::mutex verrou;
+            std::condition_variable signal;
+        };
+        auto etat = std::make_shared<Nettoyage>();
+        try
+        {
+            BRepBuilderAPI_Copy copie(resultat, Standard_True, Standard_False);
+            etat->entree = copie.Shape();
+        }
+        catch (const Standard_Failure&)
+        {
+            etat->entree = resultat;
+        }
+        std::thread([etat]() {
+            TopoDS_Shape sortie;
+            try
+            {
+                // Sans concaténation des B-splines : c'est elle qui coince le plus souvent.
+                ShapeUpgrade_UnifySameDomain nettoyage(etat->entree, true, true, false);
+                nettoyage.Build();
+                sortie = nettoyage.Shape();
+            }
+            catch (...)
+            {
+            }
+            std::lock_guard<std::mutex> garde(etat->verrou);
+            etat->sortie = sortie;
+            etat->fini = true;
+            etat->signal.notify_all();
+        }).detach();
+
+        const auto limite = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        bool termine = false;
+        {
+            std::unique_lock<std::mutex> garde(etat->verrou);
+            while (!(termine = etat->fini))
+            {
+                if (annulation && annulation->load())
+                    break;
+                if (std::chrono::steady_clock::now() >= limite)
+                    break;
+                etat->signal.wait_for(garde, std::chrono::milliseconds(50));
+            }
+            if (termine && !etat->sortie.IsNull())
+                final = etat->sortie;
+        }
+        if (!termine)
+        {
+            journalEtirement("nettoyage des faces", "abandonne (trop long)");
+            if (annulation && annulation->load())
+            {
+                if (interrompu)
+                    *interrompu = true;
+                return forme;
+            }
+        }
     }
 
+    journalEtirement("nettoyage des faces", "termine");
     // Garde-fou : une pièce devenue géométriquement invalide (après de nombreuses modifications,
     // par exemple) ferait échouer ou planter les opérations suivantes et l'affichage. On tente une
     // réparation ; sinon on refuse l'étirement et on garde la pièce telle qu'elle était.
@@ -443,6 +569,7 @@ TopoDS_Shape etirerFace(const TopoDS_Shape& forme, const TopoDS_Shape& face, dou
     {
         return forme;
     }
+    journalEtirement("verification", "terminee");
     return final;
 }
 

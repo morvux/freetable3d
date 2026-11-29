@@ -257,8 +257,10 @@ private:
         double       distance = 0.0;
         bool         interrompu = false; // trop long, annulé ou en erreur
         bool         inchange = false;   // l'opération a échoué : la forme est celle d'origine
+        bool         apercu = false;     // calcul rapide (sans nettoyage) pour l'affichage en direct
+        bool         annule = false;     // abandonné parce que la souris a bougé entre-temps
     };
-    void lancerCalculEtirement();
+    void lancerCalculEtirement(); // aperçu rapide, ou calcul définitif si le geste est terminé
     void calculEtirementTermine(const std::shared_ptr<CalculEtirement>& resultat);
     void afficherEtirement();
     void finaliserEtirement();
@@ -383,6 +385,15 @@ private:
     TopoDS_Shape                       m_formeCalculee;
     bool                               m_calculInchange = false;
     bool                               m_calculInterrompu = false;
+    // Retour immédiat pendant le geste : le prisme ajouté (ou retiré) est dessiné à chaque
+    // mouvement de souris ; la vraie pièce, plus lente à calculer, n'est recalculée qu'une fois la
+    // souris immobile (m_minuterieEtirement), puis au relâchement.
+    Handle(AIS_Shape)                  m_apercuPrisme;
+    bool                               m_prismeVersExterieur = true;
+    bool                               m_affichageCalcule = false; // m_objetEtire montre un résultat calculé
+    QTimer*                            m_minuterieEtirement = nullptr;
+    void afficherPrismeEtirement(double distance);
+    void retirerPrismeEtirement();
 
     // Esquisse
     bool                      m_esquisseActive = false;

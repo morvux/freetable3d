@@ -1838,7 +1838,11 @@ void MainWindow::proposerRecuperation()
 
 void MainWindow::majTitre()
 {
-    const QString nom = m_chemin.isEmpty() ? tr("Sans titre") : QFileInfo(m_chemin).fileName();
+    QString nom = tr("Sans titre");
+    if (!m_chemin.isEmpty())
+        nom = QFileInfo(m_chemin).fileName();
+    else if (!m_nomImporte.isEmpty())
+        nom = m_nomImporte;
     setWindowTitle(QStringLiteral("%1%2 — FreeTable3D").arg(nom, m_modifie ? QStringLiteral(" *") : QString()));
 }
 
@@ -1914,6 +1918,7 @@ void MainWindow::nouveauProjet()
         quitterEsquisse();
     m_document = Document();
     m_chemin.clear();
+    m_nomImporte.clear();
     rafraichir();
     m_modifie = false;
     majTitre();
@@ -1942,6 +1947,7 @@ void MainWindow::ouvrirProjet()
         quitterEsquisse();
     m_document = std::move(charge);
     m_chemin = chemin;
+    m_nomImporte.clear();
     rafraichir();
     m_vue->recadrer();
     m_modifie = false;
@@ -2002,9 +2008,14 @@ void MainWindow::importerSTEP()
     std::vector<std::pair<TopoDS_Shape, std::string>> nouvelles;
     for (const modelisation::PieceImportee& piece : pieces)
         nouvelles.emplace_back(piece.forme, piece.nom);
+    const bool documentVide = m_document.vide();
     m_document.ajouterPieces(nouvelles, tr("Import").toStdString());
     rafraichir();
     m_vue->recadrer();
+    // Un projet sans nom qui ne contient que ce fichier en prend le nom dans la barre de titre
+    if (documentVide && m_chemin.isEmpty())
+        m_nomImporte = QFileInfo(chemin).fileName();
+    majTitre();
 }
 
 void MainWindow::exporterSTEP()

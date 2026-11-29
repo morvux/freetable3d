@@ -117,6 +117,7 @@ private:
     int      m_idPieceEsquisse = 0;      // pièce portant la face d'esquisse (0 = plan de base)
 
     QString m_chemin;        // fichier .ft3d courant (vide = projet jamais enregistré)
+    QString m_nomImporte;    // nom du fichier STEP importé dans un projet encore sans nom (titre de la fenêtre)
     bool    m_modifie = false;
 
     std::unique_ptr<QLockFile> m_verrou; // une seule instance gère la sauvegarde automatique
