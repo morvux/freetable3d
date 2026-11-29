@@ -24,30 +24,35 @@ namespace
 // Lignes parallèles à X (y = p) et à Y (x = p) pour p = ±pas, ±2*pas, ...
 // On saute les multiples de pasExclu (0 = on ne saute rien) : ils sont dessinés
 // par un autre groupe. L'axe lui-même (p = 0) est toujours exclu.
-Handle(Graphic3d_ArrayOfSegments) lignesQuadrillage(int demiTaille, int pas, int pasExclu)
+Handle(Graphic3d_ArrayOfSegments) lignesQuadrillage(int demiX, int demiY, int pas, int pasExclu)
 {
-    std::vector<int> positions;
-    for (int p = pas; p <= demiTaille; p += pas)
-    {
-        if (pasExclu > 0 && p % pasExclu == 0)
-            continue;
-        positions.push_back(p);
-        positions.push_back(-p);
-    }
-    if (positions.empty())
+    std::vector<int> positionsY, positionsX; // y = p (parallèles à X) et x = p (parallèles à Y)
+    for (int p = pas; p <= demiY; p += pas)
+        if (!(pasExclu > 0 && p % pasExclu == 0))
+            positionsY.push_back(p);
+    for (int p = pas; p <= demiX; p += pas)
+        if (!(pasExclu > 0 && p % pasExclu == 0))
+            positionsX.push_back(p);
+    if (positionsX.empty() && positionsY.empty())
         return Handle(Graphic3d_ArrayOfSegments)();
 
-    // 4 sommets par position : un segment parallèle à X et un segment parallèle à Y
-    Handle(Graphic3d_ArrayOfSegments) segments =
-        new Graphic3d_ArrayOfSegments(static_cast<int>(positions.size()) * 4);
+    Handle(Graphic3d_ArrayOfSegments) segments = new Graphic3d_ArrayOfSegments(
+        static_cast<int>(positionsX.size() + positionsY.size()) * 4);
 
-    const double d = demiTaille;
-    for (int p : positions)
+    const double dx = demiX, dy = demiY;
+    for (int p : positionsY)
     {
-        segments->AddVertex(gp_Pnt(-d, p, 0.0));
-        segments->AddVertex(gp_Pnt(d, p, 0.0));
-        segments->AddVertex(gp_Pnt(p, -d, 0.0));
-        segments->AddVertex(gp_Pnt(p, d, 0.0));
+        segments->AddVertex(gp_Pnt(-dx, p, 0.0));
+        segments->AddVertex(gp_Pnt(dx, p, 0.0));
+        segments->AddVertex(gp_Pnt(-dx, -p, 0.0));
+        segments->AddVertex(gp_Pnt(dx, -p, 0.0));
+    }
+    for (int p : positionsX)
+    {
+        segments->AddVertex(gp_Pnt(p, -dy, 0.0));
+        segments->AddVertex(gp_Pnt(p, dy, 0.0));
+        segments->AddVertex(gp_Pnt(-p, -dy, 0.0));
+        segments->AddVertex(gp_Pnt(-p, dy, 0.0));
     }
     return segments;
 }
@@ -76,7 +81,7 @@ void ajouterAxe(const Handle(Prs3d_Presentation)& presentation,
 }
 
 // Graduations : valeur en mm tous les « pas » le long des axes X et Y (texte de taille fixe à l'écran).
-void ajouterGraduations(const Handle(Prs3d_Presentation)& presentation, int demiTaille, int pas)
+void ajouterGraduations(const Handle(Prs3d_Presentation)& presentation, int demiX, int demiY, int pas)
 {
     if (pas <= 0)
         return;
@@ -90,7 +95,8 @@ void ajouterGraduations(const Handle(Prs3d_Presentation)& presentation, int demi
 
         Handle(Graphic3d_Group) groupe = presentation->NewGroup();
         groupe->SetGroupPrimitivesAspect(aspect->Aspect());
-        for (int p = -demiTaille; p <= demiTaille; p += pas)
+        const int demi = surX ? demiX : demiY;
+        for (int p = -demi; p <= demi; p += pas)
         {
             if (p == 0)
                 continue;
@@ -105,10 +111,10 @@ void ajouterGraduations(const Handle(Prs3d_Presentation)& presentation, int demi
 }
 
 // Lignes au 1/10 de mm (hors multiples du mm) dans la fenêtre [cx±demi] x [cy±demi].
-Handle(Graphic3d_ArrayOfSegments) lignesDixiemes(int cx, int cy, int demi, int demiTaille)
+Handle(Graphic3d_ArrayOfSegments) lignesDixiemes(int cx, int cy, int demi, int demiX, int demiY)
 {
-    const int xMin = std::max(cx - demi, -demiTaille), xMax = std::min(cx + demi, demiTaille);
-    const int yMin = std::max(cy - demi, -demiTaille), yMax = std::min(cy + demi, demiTaille);
+    const int xMin = std::max(cx - demi, -demiX), xMax = std::min(cx + demi, demiX);
+    const int yMin = std::max(cy - demi, -demiY), yMax = std::min(cy + demi, demiY);
     if (xMin >= xMax || yMin >= yMax)
         return Handle(Graphic3d_ArrayOfSegments)();
 
@@ -135,7 +141,7 @@ Handle(Graphic3d_ArrayOfSegments) lignesDixiemes(int cx, int cy, int demi, int d
 
 // Graduations fines le long des axes, dans la fenêtre : pas en dixièmes de mm.
 void ajouterGraduationsFines(const Handle(Prs3d_Presentation)& presentation, int cx, int cy,
-                             int demi, int demiTaille, int pasDixiemes)
+                             int demi, int demiX, int demiY, int pasDixiemes)
 {
     auto etiquettes = [&](const Quantity_Color& couleur, bool surX) {
         Handle(Prs3d_TextAspect) aspect = new Prs3d_TextAspect();
@@ -147,8 +153,9 @@ void ajouterGraduationsFines(const Handle(Prs3d_Presentation)& presentation, int
         Handle(Graphic3d_Group) groupe = presentation->NewGroup();
         groupe->SetGroupPrimitivesAspect(aspect->Aspect());
         const int c = surX ? cx : cy;
-        const int debut = std::max(c - demi, -demiTaille) * 10;
-        const int fin = std::min(c + demi, demiTaille) * 10;
+        const int borne = surX ? demiX : demiY;
+        const int debut = std::max(c - demi, -borne) * 10;
+        const int fin = std::min(c + demi, borne) * 10;
         for (int k = (debut / pasDixiemes) * pasDixiemes; k <= fin; k += pasDixiemes)
         {
             if (k == 0 || k < debut)
@@ -173,7 +180,8 @@ void ajouterGraduationsFines(const Handle(Prs3d_Presentation)& presentation, int
 } // namespace
 
 GrilleAxes::GrilleAxes(int demiTaille, int pasMineur, int pasMajeur)
-    : m_demiTaille(demiTaille)
+    : m_demiX(demiTaille)
+    , m_demiY(demiTaille)
     , m_pasMineur(pasMineur)
     , m_pasMajeur(pasMajeur)
 {
@@ -185,35 +193,53 @@ void GrilleAxes::Compute(const Handle(PrsMgr_PresentationManager)&,
 {
     // Lignes mineures (millimètre) : très discrètes pour ne pas gêner la lecture
     ajouterGroupe(presentation,
-                  lignesQuadrillage(m_demiTaille, m_pasMineur, m_pasMajeur),
+                  lignesQuadrillage(m_demiX, m_demiY, m_pasMineur, m_pasMajeur),
                   Quantity_Color(0.21, 0.24, 0.28, Quantity_TOC_RGB), 1.0);
 
     // Lignes majeures (tous les 10 mm)
     ajouterGroupe(presentation,
-                  lignesQuadrillage(m_demiTaille, m_pasMajeur, 0),
+                  lignesQuadrillage(m_demiX, m_demiY, m_pasMajeur, 0),
                   Quantity_Color(0.36, 0.40, 0.46, Quantity_TOC_RGB), 1.0);
 
     // Graduations numérotées (mm) le long des axes X et Y
-    ajouterGraduations(presentation, m_demiTaille, m_pasMajeur);
+    ajouterGraduations(presentation, m_demiX, m_demiY, m_pasMajeur);
 
     // Détail au zoom : 0,1 mm (lignes + graduations) ou graduations au mm
     if (m_niveau >= 2)
     {
-        ajouterGroupe(presentation, lignesDixiemes(m_cx, m_cy, m_demi, m_demiTaille),
+        ajouterGroupe(presentation, lignesDixiemes(m_cx, m_cy, m_demi, m_demiX, m_demiY),
                       Quantity_Color(0.10, 0.36, 0.42, Quantity_TOC_RGB), 1.0);
     }
     // Chiffres : uniquement les millimètres (pas de chiffres pour les dixièmes)
     if (m_niveau >= 1)
-        ajouterGraduationsFines(presentation, m_cx, m_cy, m_demi, m_demiTaille, 10);
+        ajouterGraduationsFines(presentation, m_cx, m_cy, m_demi, m_demiX, m_demiY, 10);
 
     // Axes : X rouge, Y vert, Z bleu
-    const double d = m_demiTaille;
-    ajouterAxe(presentation, gp_Pnt(-d, 0, 0), gp_Pnt(d, 0, 0),
+    const double dx = m_demiX, dy = m_demiY, dz = std::max(m_demiX, m_demiY);
+    ajouterAxe(presentation, gp_Pnt(-dx, 0, 0), gp_Pnt(dx, 0, 0),
                Quantity_Color(0.90, 0.25, 0.25, Quantity_TOC_RGB));
-    ajouterAxe(presentation, gp_Pnt(0, -d, 0), gp_Pnt(0, d, 0),
+    ajouterAxe(presentation, gp_Pnt(0, -dy, 0), gp_Pnt(0, dy, 0),
                Quantity_Color(0.30, 0.80, 0.30, Quantity_TOC_RGB));
-    ajouterAxe(presentation, gp_Pnt(0, 0, -d), gp_Pnt(0, 0, d),
+    ajouterAxe(presentation, gp_Pnt(0, 0, -dz), gp_Pnt(0, 0, dz),
                Quantity_Color(0.30, 0.50, 1.00, Quantity_TOC_RGB));
+}
+
+bool GrilleAxes::definirTaille(int demiX, int demiY)
+{
+    // Multiples du pas majeur, pour que les lignes tombent juste ; bornés pour rester fluide
+    auto arrondi = [this](int v) {
+        const int pas = std::max(1, m_pasMajeur);
+        v = std::max(v, pas);
+        v = ((v + pas - 1) / pas) * pas;
+        return std::min(v, 600);
+    };
+    demiX = arrondi(demiX);
+    demiY = arrondi(demiY);
+    if (demiX == m_demiX && demiY == m_demiY)
+        return false;
+    m_demiX = demiX;
+    m_demiY = demiY;
+    return true;
 }
 
 bool GrilleAxes::definirDetail(int niveau, int cx, int cy, int demi)

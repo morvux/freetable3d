@@ -5,7 +5,8 @@
 //
 //  - lignes mineures : tous les pasMineur mm  (très discrètes)
 //  - lignes majeures : tous les pasMajeur mm  (plus visibles)
-//  - la grille s'étend de -demiTaille à +demiTaille mm en X et en Y
+//  - la grille s'étend de -demiX à +demiX mm en X et de -demiY à +demiY mm en Y
+//    (par défaut ±100 mm ; elle suit la taille du plateau d'impression, voir definirTaille)
 
 #include <AIS_InteractiveObject.hxx>
 #include <PrsMgr_PresentationManager.hxx>
@@ -28,6 +29,12 @@ public:
     void ComputeSelection(const Handle(SelectMgr_Selection)& selection,
                           const Standard_Integer mode) override;
 
+    // Adapte l'étendue de la grille (demi-largeur X, demi-profondeur Y, en mm). Les valeurs sont
+    // arrondies au multiple du pas majeur supérieur. Renvoie true si elle a changé (réafficher).
+    bool definirTaille(int demiX, int demiY);
+    int demiX() const { return m_demiX; }
+    int demiY() const { return m_demiY; }
+
     // Grille adaptative : quand on zoome, des lignes au 1/10 de mm apparaissent dans
     // une fenêtre carrée centrée sur (cx, cy) de demi-côté « demi » (mm entiers).
     //  - niveau 0 : rien de plus ; 1 : graduations au mm ; 2 : lignes au 0,1 mm + graduations au 0,1 mm
@@ -43,7 +50,8 @@ private:
     int m_cx = 0;
     int m_cy = 0;
     int m_demi = 0;
-    int m_demiTaille;
+    int m_demiX;
+    int m_demiY;
     int m_pasMineur;
     int m_pasMajeur;
 };

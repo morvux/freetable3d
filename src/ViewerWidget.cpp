@@ -198,7 +198,7 @@ ViewerWidget::ViewerWidget(QWidget* parent)
     attacherFenetre();
 #endif
 
-    // Grille millimétrique de ±100 mm : lignes fines au mm, lignes marquées tous les 10 mm
+    // Grille millimétrique (±100 mm au départ, ajustée ensuite à la taille du plateau) : lignes fines au mm, lignes marquées tous les 10 mm
     m_grille = new GrilleAxes(100, 1, 10);
     m_contexte->Display(m_grille, 0, -1, false);
 }
@@ -266,7 +266,15 @@ void ViewerWidget::afficherPlateau(bool visible, double x, double y, double z)
         m_volumePlateau.Nullify();
     }
 
-    if (visible && x > 0.0 && y > 0.0 && z > 0.0)
+    // La grille couvre exactement le plateau (100 mm de demi-côté par défaut sans plateau)
+    const bool plateauValide = visible && x > 0.0 && y > 0.0 && z > 0.0;
+    if (!m_grille.IsNull()
+        && m_grille->definirTaille(plateauValide ? static_cast<int>(std::ceil(x / 2.0)) : 100,
+                                   plateauValide ? static_cast<int>(std::ceil(y / 2.0)) : 100)
+        && m_contexte->IsDisplayed(m_grille))
+        m_contexte->Redisplay(m_grille, false, true);
+
+    if (plateauValide)
     {
         // Plateau : dalle fine sous Z = 0 (évite de se confondre avec la grille), translucide
         m_plateau = new AIS_Shape(BRepPrimAPI_MakeBox(gp_Pnt(-x / 2.0, -y / 2.0, -0.3), x, y, 0.3).Shape());
