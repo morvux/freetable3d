@@ -2,6 +2,7 @@
 
 #include <vector>
 
+#include <QLabel>
 #include <QList>
 #include <QLockFile>
 #include <memory>
@@ -117,6 +118,7 @@ private:
     int      m_idPieceEsquisse = 0;      // pièce portant la face d'esquisse (0 = plan de base)
 
     QString m_chemin;        // fichier .ft3d courant (vide = projet jamais enregistré)
+    QWidget* m_etiquetteCalcul = nullptr; // « Calcul en cours… » centré sur la vue 3D
     QString m_nomImporte;    // nom du fichier STEP importé dans un projet encore sans nom (titre de la fenêtre)
     bool    m_modifie = false;
 

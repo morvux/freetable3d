@@ -179,6 +179,10 @@ signals:
     // (texte sur plusieurs lignes ; vide = geste terminé, on masque l'affichage).
     void apercuGeste(const QString& texte);
 
+    // Un calcul long est en cours (true) ou terminé (false) : la fenêtre affiche « Calcul en cours… »
+    // au centre de la vue.
+    void calculLent(bool actif);
+
 protected:
     // OpenCascade dessine directement dans la fenêtre : Qt ne doit pas le faire.
     QPaintEngine* paintEngine() const override { return nullptr; }
@@ -392,6 +396,11 @@ private:
     bool                               m_prismeVersExterieur = true;
     bool                               m_affichageCalcule = false; // m_objetEtire montre un résultat calculé
     QTimer*                            m_minuterieEtirement = nullptr;
+    QTimer*                            m_minuterieDessin = nullptr; // limite le redessin du prisme (~60 i/s)
+    bool                               m_dessinEnAttente = false;
+    QTimer*                            m_minuterieLenteur = nullptr; // « Calcul en cours… » si le calcul traîne
+    bool                               m_lenteurAffichee = false;
+    bool                               m_calculEstApercu = false;   // m_formeCalculee n'est pas encore nettoyée
     void afficherPrismeEtirement(double distance);
     void retirerPrismeEtirement();
 

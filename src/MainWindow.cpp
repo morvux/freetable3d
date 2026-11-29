@@ -44,6 +44,9 @@
 #include <QDir>
 #include <QFile>
 #include <QStandardPaths>
+#include <QFontMetrics>
+#include <QLinearGradient>
+#include <QPainter>
 #include <QTimer>
 
 #include "DialogueDimensions.h"
@@ -61,6 +64,93 @@ static QString dossierDocuments()
         dossier = QDir::homePath();
     return dossier;
 }
+
+namespace
+{
+
+// Petite bulle « Calcul en cours… » : pastille entièrement arrondie, dégradé sombre, légère ombre
+// et cercle de progression qui tourne. Fenêtre flottante à fond transparent ; elle laisse passer
+// la souris et ne prend jamais le focus.
+class BulleCalcul : public QWidget
+{
+public:
+    explicit BulleCalcul(QWidget* parent)
+        : QWidget(parent, Qt::ToolTip | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint)
+    {
+        setAttribute(Qt::WA_TranslucentBackground);
+        setAttribute(Qt::WA_ShowWithoutActivating);
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+
+        m_texte = QCoreApplication::translate("BulleCalcul", "Calcul en cours…");
+        QFont police = font();
+        police.setPointSizeF(police.pointSizeF() > 0 ? police.pointSizeF() * 1.05 : 10.0);
+        police.setWeight(QFont::Medium);
+        setFont(police);
+
+        const int largeurTexte = QFontMetrics(police).horizontalAdvance(m_texte);
+        setFixedSize(largeurTexte + 40 + 22 + 2 * marge, 36 + 2 * marge);
+
+        m_minuterie.setInterval(40);
+        QObject::connect(&m_minuterie, &QTimer::timeout, this, [this]() {
+            m_angle = (m_angle + 24) % 360;
+            update();
+        });
+    }
+
+protected:
+    void showEvent(QShowEvent*) override { m_minuterie.start(); }
+    void hideEvent(QHideEvent*) override { m_minuterie.stop(); }
+
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+
+        const QRectF r = QRectF(rect()).adjusted(marge, marge, -marge, -marge);
+        const double rayon = r.height() / 2.0;
+
+        // Ombre douce : plusieurs pastilles de plus en plus larges et transparentes
+        p.setPen(Qt::NoPen);
+        for (int i = 5; i >= 1; --i)
+        {
+            p.setBrush(QColor(0, 0, 0, 10 + (5 - i) * 4));
+            p.drawRoundedRect(r.adjusted(-i, -i + 2, i, i + 2), rayon + i, rayon + i);
+        }
+
+        // Corps : dégradé vertical et fin liseré clair
+        QLinearGradient degrade(r.topLeft(), r.bottomLeft());
+        degrade.setColorAt(0.0, QColor(52, 61, 79));
+        degrade.setColorAt(1.0, QColor(31, 37, 50));
+        p.setBrush(degrade);
+        p.setPen(QPen(QColor(255, 255, 255, 46), 1.0));
+        p.drawRoundedRect(r, rayon, rayon);
+
+        // Cercle de progression : piste discrète + arc orange qui tourne
+        const QPointF centre(r.left() + 26.0, r.center().y());
+        const QRectF  cercle(centre.x() - 8.0, centre.y() - 8.0, 16.0, 16.0);
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(QColor(255, 255, 255, 40), 2.6));
+        p.drawEllipse(cercle);
+        QPen arc(QColor(240, 136, 62), 2.6);
+        arc.setCapStyle(Qt::RoundCap);
+        p.setPen(arc);
+        p.drawArc(cercle, -m_angle * 16, -110 * 16);
+
+        // Texte
+        p.setPen(QColor(232, 236, 242));
+        p.setFont(font());
+        p.drawText(QRectF(r.left() + 46.0, r.top(), r.width() - 46.0 - 12.0, r.height()),
+                   Qt::AlignVCenter | Qt::AlignLeft, m_texte);
+    }
+
+private:
+    static constexpr int marge = 8; // place pour l'ombre
+    QString m_texte;
+    QTimer  m_minuterie;
+    int     m_angle = 0;
+};
+
+} // namespace
 
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent)
@@ -97,6 +187,23 @@ MainWindow::MainWindow(QWidget* parent)
             QToolTip::hideText();
         else
             QToolTip::showText(QCursor::pos() + QPoint(20, 24), texte, m_vue);
+    });
+
+    // Calcul long (étirement d'une pièce complexe) : message au centre de la vue 3D
+    connect(m_vue, &ViewerWidget::calculLent, this, [this](bool actif) {
+        if (!m_etiquetteCalcul)
+        {
+            m_etiquetteCalcul = new BulleCalcul(this);
+        }
+        if (!actif)
+        {
+            m_etiquetteCalcul->hide();
+            return;
+        }
+        const QPoint centre = m_vue->mapToGlobal(m_vue->rect().center());
+        m_etiquetteCalcul->move(centre - QPoint(m_etiquetteCalcul->width() / 2, m_etiquetteCalcul->height() / 2));
+        m_etiquetteCalcul->show();
+        m_etiquetteCalcul->raise();
     });
 
     // Déplacement à la souris terminé : on l'enregistre dans le document (annulable)

@@ -727,6 +727,7 @@ bool ViewerWidget::preparerEtirement(const Handle(SelectMgr_EntityOwner)& propri
     m_formeCalculee.Nullify();
     m_calculInchange  = false;
     m_calculInterrompu = false;
+    m_calculEstApercu = false;
     m_terminaisonDifferee = false;
     m_affichageCalcule = false;
     retirerPrismeEtirement();
@@ -773,8 +774,29 @@ void ViewerWidget::mettreAJourEtirement(const QPoint& ecran)
     if (m_calculEtirementEnCours && !m_terminaisonDifferee && m_annulationEtirement)
         m_annulationEtirement->store(true);
 
-    // Retour immédiat : on dessine seulement le prisme ajouté ou retiré, à côté de la pièce.
-    afficherPrismeEtirement(distance);
+    // Retour immédiat : on dessine seulement le prisme ajouté ou retiré, à côté de la pièce. Le
+    // redessin est limité à environ 60 images par seconde ; la dernière valeur est toujours dessinée.
+    if (!m_minuterieDessin)
+    {
+        m_minuterieDessin = new QTimer(this);
+        m_minuterieDessin->setSingleShot(true);
+        connect(m_minuterieDessin, &QTimer::timeout, this, [this]() {
+            if (m_dessinEnAttente && !m_objetEtire.IsNull() && !m_terminaisonDifferee)
+            {
+                m_dessinEnAttente = false;
+                afficherPrismeEtirement(m_distance);
+                m_minuterieDessin->start(16);
+            }
+        });
+    }
+    if (m_minuterieDessin->isActive())
+        m_dessinEnAttente = true;
+    else
+    {
+        m_dessinEnAttente = false;
+        afficherPrismeEtirement(distance);
+        m_minuterieDessin->start(16);
+    }
     annoncerGeste(tr("Étirement : %1 mm").arg(QString::number(distance, 'f', 2)));
 
     // La vraie pièce (fusion complète) est calculée quand la souris s'arrête un instant.
@@ -788,7 +810,7 @@ void ViewerWidget::mettreAJourEtirement(const QPoint& ecran)
                 lancerCalculEtirement();
         });
     }
-    m_minuterieEtirement->start(250);
+    m_minuterieEtirement->start(120);
 }
 
 // Dessine le prisme que l'étirement ajouterait (distance > 0) ou retirerait (distance < 0), sans
@@ -866,15 +888,42 @@ void ViewerWidget::lancerCalculEtirement()
         m_filEtirement.join(); // le fil précédent a fini (son résultat est déjà arrivé)
 
     m_calculEtirementEnCours = true;
+
+    // Si le calcul traîne, on l'indique près du curseur : la pièce ne bouge pas, mais le logiciel
+    // travaille (le message revient toutes les 0,4 s tant que le calcul dure).
+    if (!m_minuterieLenteur)
+    {
+        m_minuterieLenteur = new QTimer(this);
+        connect(m_minuterieLenteur, &QTimer::timeout, this, [this]() {
+            if (!m_calculEtirementEnCours || m_objetEtire.IsNull())
+            {
+                m_minuterieLenteur->stop();
+                return;
+            }
+            if (!m_lenteurAffichee)
+            {
+                m_lenteurAffichee = true;
+                emit calculLent(true);
+            }
+        });
+    }
+    m_minuterieLenteur->start(400);
+
     const double distance = m_distance;
     const TopoDS_Shape forme = m_formeInitiale;
     const TopoDS_Shape face = m_faceEtiree;
     const bool apercu = !m_terminaisonDifferee; // geste terminé : calcul complet
+    // Au relâchement, si l'aperçu de cette valeur vient d'être calculé, on ne refait pas la
+    // fusion : on se contente de la nettoyer et de la vérifier.
+    TopoDS_Shape base;
+    if (!apercu && m_calculEstApercu && !m_calculInchange && !m_calculInterrompu && distance != 0.0
+        && m_distanceCalculee == distance && !m_formeCalculee.IsNull())
+        base = m_formeCalculee;
     auto annulation = std::make_shared<std::atomic<bool>>(false);
     m_annulationEtirement = annulation;
     QPointer<ViewerWidget> moi(this);
 
-    m_filEtirement = std::thread([moi, annulation, forme, face, distance, apercu]() {
+    m_filEtirement = std::thread([moi, annulation, forme, face, distance, apercu, base]() {
         auto resultat = std::make_shared<CalculEtirement>();
         resultat->distance = distance;
         resultat->apercu = apercu;
@@ -884,7 +933,9 @@ void ViewerWidget::lancerCalculEtirement()
             bool interrompu = false;
             modelisation::journalEtirement("fil", "demarrage du calcul");
             const TopoDS_Shape nouvelle =
-                modelisation::etirerFace(forme, face, distance, 120.0, &interrompu, annulation.get(), apercu);
+                base.IsNull() ? modelisation::etirerFace(forme, face, distance, 120.0, &interrompu,
+                                                         annulation.get(), apercu)
+                              : modelisation::nettoyerEtirement(forme, base, &interrompu, annulation.get());
             resultat->interrompu = interrompu;
             if (interrompu || nouvelle.IsSame(forme))
             {
@@ -930,6 +981,13 @@ void ViewerWidget::lancerCalculEtirement()
 void ViewerWidget::calculEtirementTermine(const std::shared_ptr<CalculEtirement>& resultat)
 {
     m_calculEtirementEnCours = false;
+    if (m_minuterieLenteur)
+        m_minuterieLenteur->stop();
+    if (m_lenteurAffichee)
+    {
+        m_lenteurAffichee = false;
+        emit calculLent(false);
+    }
     modelisation::journalEtirement("fenetre", "resultat recu");
     if (m_objetEtire.IsNull())
         return; // geste abandonné entre-temps
@@ -948,6 +1006,7 @@ void ViewerWidget::calculEtirementTermine(const std::shared_ptr<CalculEtirement>
     m_formeCalculee    = resultat->forme;
     m_calculInchange   = resultat->inchange;
     m_calculInterrompu = resultat->interrompu;
+    m_calculEstApercu  = resultat->apercu;
     afficherEtirement();
 
     if (m_distance != m_distanceCalculee || (m_terminaisonDifferee && resultat->apercu))
@@ -1156,6 +1215,9 @@ void ViewerWidget::terminerGeste()
         m_terminaisonDifferee = true;
         if (m_minuterieEtirement)
             m_minuterieEtirement->stop();
+        if (m_minuterieDessin)
+            m_minuterieDessin->stop();
+        m_dessinEnAttente = false;
         emit messageApercu(tr("Calcul de l'étirement en cours…"));
         if (!m_calculEtirementEnCours)
             lancerCalculEtirement();
@@ -1169,6 +1231,14 @@ void ViewerWidget::finaliserEtirement()
     emit apercuGeste(QString());
     if (m_minuterieEtirement)
         m_minuterieEtirement->stop();
+    if (m_minuterieDessin)
+        m_minuterieDessin->stop();
+    m_dessinEnAttente = false;
+    if (m_lenteurAffichee)
+    {
+        m_lenteurAffichee = false;
+        emit calculLent(false);
+    }
     retirerPrismeEtirement();
     m_affichageCalcule = false;
     const Handle(AIS_Shape) objet = m_objetEtire;

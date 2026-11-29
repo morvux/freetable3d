@@ -60,6 +60,12 @@ TopoDS_Shape etirerFace(const TopoDS_Shape& forme, const TopoDS_Shape& face, dou
                         double delaiMaxSec = 0.0, bool* interrompu = nullptr,
                         const std::atomic<bool>* annulation = nullptr, bool apercu = false);
 
+// Fusion des faces coplanaires et vérification d'un résultat brut d'étirement (calculé avec
+// apercu = true) : évite de refaire la fusion complète au relâchement. Retourne `forme` si le
+// résultat est invalide ou si le nettoyage est interrompu.
+TopoDS_Shape nettoyerEtirement(const TopoDS_Shape& forme, const TopoDS_Shape& resultat,
+                               bool* interrompu = nullptr, const std::atomic<bool>* annulation = nullptr);
+
 // Descend ou remonte la forme pour que son point le plus bas soit exactement à Z = 0
 // (sur le plateau d'impression).
 TopoDS_Shape poserSurPlateau(const TopoDS_Shape& forme);

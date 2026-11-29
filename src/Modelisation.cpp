@@ -319,6 +319,19 @@ namespace
 
 // Indicateur d'avancement qui n'affiche rien mais demande l'arrêt de l'opération OpenCascade
 // quand le délai accordé est dépassé.
+// Fusionne les faces coplanaires, les arêtes contiguës portées par une même courbe (deux segments
+// alignés bout à bout, deux arcs d'un même cercle...) et, si demandé, les B-splines successives.
+// Une petite tolérance rattrape les écarts de quelques 1e-6 mm des pièces importées ou issues de
+// nombreuses opérations, qui empêchent sinon cette fusion.
+TopoDS_Shape unifierMemeDomaine(const TopoDS_Shape& forme, bool concatenerBSplines = true)
+{
+    ShapeUpgrade_UnifySameDomain nettoyage(forme, Standard_True, Standard_True, concatenerBSplines);
+    nettoyage.SetLinearTolerance(1e-5);
+    nettoyage.SetAngularTolerance(1e-5);
+    nettoyage.Build();
+    return nettoyage.Shape();
+}
+
 class ArretSurDelai : public Message_ProgressIndicator
 {
 public:
@@ -479,9 +492,19 @@ TopoDS_Shape etirerFace(const TopoDS_Shape& forme, const TopoDS_Shape& face, dou
         return resultat;
     }
 
+    return nettoyerEtirement(forme, resultat, interrompu, annulation);
+}
+
+// Deuxième moitié de l'étirement : fusion des faces coplanaires et vérification du résultat brut
+// de l'opération booléenne. Séparée pour pouvoir la refaire seule sur un aperçu déjà calculé.
+TopoDS_Shape nettoyerEtirement(const TopoDS_Shape& forme, const TopoDS_Shape& resultat, bool* interrompu,
+                               const std::atomic<bool>* annulation)
+{
+    if (resultat.IsNull())
+        return forme;
+    journalEtirement("operation booleenne", "terminee");
     // Fusionne les faces coplanaires créées par l'opération : un cube étiré
     // reste un pavé à six faces.
-    journalEtirement("operation booleenne", "terminee");
     TopoDS_Shape final = resultat;
     {
         // Le nettoyage (UnifySameDomain) n'est pas interruptible et peut s'éterniser sur certaines
@@ -510,9 +533,7 @@ TopoDS_Shape etirerFace(const TopoDS_Shape& forme, const TopoDS_Shape& face, dou
             try
             {
                 // Sans concaténation des B-splines : c'est elle qui coince le plus souvent.
-                ShapeUpgrade_UnifySameDomain nettoyage(etat->entree, true, true, false);
-                nettoyage.Build();
-                sortie = nettoyage.Shape();
+                sortie = unifierMemeDomaine(etat->entree, false);
             }
             catch (...)
             {
@@ -1227,9 +1248,7 @@ bool allongerSelonAxe(TopoDS_Shape& forme, int axe, double delta)
     if (resultat.IsNull())
         return false;
 
-    ShapeUpgrade_UnifySameDomain nettoyage(resultat, true, true, true);
-    nettoyage.Build();
-    forme = nettoyage.Shape();
+    forme = unifierMemeDomaine(resultat);
     return true;
 }
 
@@ -1400,9 +1419,7 @@ bool booleen(const TopoDS_Shape& base, const std::vector<TopoDS_Shape>& outils,
     }
 
     // Fusionne les faces coplanaires issues de l'opération
-    ShapeUpgrade_UnifySameDomain nettoyage(courant, true, true, true);
-    nettoyage.Build();
-    resultat = nettoyage.Shape();
+    resultat = unifierMemeDomaine(courant);
     return !resultat.IsNull();
 }
 
@@ -1520,9 +1537,7 @@ bool extruderProfils(const std::vector<TopoDS_Shape>& faces, const gp_Vec& vecte
         if (courant.IsNull() || !TopExp_Explorer(courant, TopAbs_SOLID).More())
             return false;
 
-        ShapeUpgrade_UnifySameDomain nettoyage(courant, true, true, true);
-        nettoyage.Build();
-        resultat = nettoyage.Shape();
+        resultat = unifierMemeDomaine(courant);
     }
     catch (const Standard_Failure&)
     {
