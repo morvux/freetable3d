@@ -933,7 +933,7 @@ void ViewerWidget::lancerCalculEtirement()
             bool interrompu = false;
             modelisation::journalEtirement("fil", "demarrage du calcul");
             const TopoDS_Shape nouvelle =
-                base.IsNull() ? modelisation::etirerFace(forme, face, distance, 120.0, &interrompu,
+                base.IsNull() ? modelisation::etirerFace(forme, face, distance, apercu ? 6.0 : 30.0, &interrompu,
                                                          annulation.get(), apercu)
                               : modelisation::nettoyerEtirement(forme, base, &interrompu, annulation.get());
             resultat->interrompu = interrompu;
@@ -998,6 +998,21 @@ void ViewerWidget::calculEtirementTermine(const std::shared_ptr<CalculEtirement>
     {
         const bool minuterieActive = m_minuterieEtirement && m_minuterieEtirement->isActive();
         if (m_terminaisonDifferee || (resultat->distance != m_distance && !minuterieActive))
+            lancerCalculEtirement();
+        return;
+    }
+
+    // Aperçu trop long ou impossible pour cette valeur : on garde le prisme affiché (la pièce n'est
+    // pas modifiée) et on prévient ; au relâchement, l'étirement ne sera pas appliqué.
+    if (resultat->interrompu && !m_terminaisonDifferee)
+    {
+        m_distanceCalculee = resultat->distance;
+        m_formeCalculee    = resultat->forme;
+        m_calculInchange   = true;
+        m_calculInterrompu = true;
+        m_calculEstApercu  = true;
+        emit messageApercu(tr("Calcul trop long ou impossible pour cette pièce avec cette valeur."));
+        if (m_distance != m_distanceCalculee)
             lancerCalculEtirement();
         return;
     }
@@ -1213,6 +1228,13 @@ void ViewerWidget::terminerGeste()
         // Le résultat définitif (avec fusion des faces coplanaires et vérification) se calcule
         // maintenant, une seule fois ; pendant le geste, seul l'aperçu rapide était calculé.
         m_terminaisonDifferee = true;
+        // Cette valeur a déjà été essayée et abandonnée (trop long ou impossible) : inutile de
+        // recommencer, on garde la pièce telle qu'elle était.
+        if (!m_calculEtirementEnCours && m_calculInterrompu && m_distanceCalculee == m_distance)
+        {
+            finaliserEtirement();
+            return;
+        }
         if (m_minuterieEtirement)
             m_minuterieEtirement->stop();
         if (m_minuterieDessin)

@@ -2115,12 +2115,11 @@ void MainWindow::importerSTEP()
     std::vector<std::pair<TopoDS_Shape, std::string>> nouvelles;
     for (const modelisation::PieceImportee& piece : pieces)
         nouvelles.emplace_back(piece.forme, piece.nom);
-    const bool documentVide = m_document.vide();
     m_document.ajouterPieces(nouvelles, tr("Import").toStdString());
     rafraichir();
     m_vue->recadrer();
-    // Un projet sans nom qui ne contient que ce fichier en prend le nom dans la barre de titre
-    if (documentVide && m_chemin.isEmpty())
+    // Un projet sans nom prend dans la barre de titre le nom du dernier fichier importé
+    if (m_chemin.isEmpty())
         m_nomImporte = QFileInfo(chemin).fileName();
     majTitre();
 }

@@ -34,6 +34,8 @@
 #include <thread>
 #include <memory>
 #include <BRepBuilderAPI_Copy.hxx>
+#include <functional>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -332,6 +334,64 @@ TopoDS_Shape unifierMemeDomaine(const TopoDS_Shape& forme, bool concatenerBSplin
     return nettoyage.Shape();
 }
 
+// Nombre d'opérations booléennes abandonnées qui tournent encore en arrière-plan.
+std::atomic<int> g_calculsAbandonnes{0};
+
+// Exécute `travail` dans un fil à part et attend sa fin au plus `delaiSec` secondes (ou jusqu'à ce que
+// `annulation` passe à true). Retourne true si le travail a fini à temps. Sinon le fil est abandonné :
+// il continue en arrière-plan, mais on lui demande de s'arrêter (drapeau `arretInterne`, que
+// `travail` doit surveiller) et il ne touche plus à rien qui appartienne à l'appelant.
+bool executerAbandonnable(std::function<void(const std::shared_ptr<std::atomic<bool>>&)> travail,
+                          double delaiSec, const std::atomic<bool>* annulation)
+{
+    struct Etat
+    {
+        std::mutex              verrou;
+        std::condition_variable signal;
+        bool                    fini = false;
+        bool                    abandonne = false;
+    };
+    auto etat = std::make_shared<Etat>();
+    auto arretInterne = std::make_shared<std::atomic<bool>>(false);
+
+    std::thread([etat, arretInterne, travail]() {
+        try
+        {
+            travail(arretInterne);
+        }
+        catch (...)
+        {
+        }
+        bool etaitAbandonne = false;
+        {
+            std::lock_guard<std::mutex> garde(etat->verrou);
+            etat->fini = true;
+            etaitAbandonne = etat->abandonne;
+        }
+        etat->signal.notify_all();
+        if (etaitAbandonne)
+            --g_calculsAbandonnes;
+    }).detach();
+
+    const auto limite = std::chrono::steady_clock::now()
+                        + std::chrono::milliseconds(static_cast<long long>(std::min(delaiSec, 1e6) * 1000.0));
+    std::unique_lock<std::mutex> garde(etat->verrou);
+    while (!etat->fini)
+    {
+        if (annulation && annulation->load())
+            break;
+        if (std::chrono::steady_clock::now() >= limite)
+            break;
+        etat->signal.wait_for(garde, std::chrono::milliseconds(30));
+    }
+    if (etat->fini)
+        return true;
+    etat->abandonne = true;
+    ++g_calculsAbandonnes;
+    arretInterne->store(true);
+    return false;
+}
+
 class ArretSurDelai : public Message_ProgressIndicator
 {
 public:
@@ -385,105 +445,141 @@ TopoDS_Shape etirerFace(const TopoDS_Shape& forme, const TopoDS_Shape& face, dou
     // ... puis on l'ajoute à la pièce (étirement) ou on le retire (rentrée).
     // Les pièces importées ont souvent des faces décalées de quelques 1e-7 mm : une petite
     // tolérance floue évite les cas où l'opération s'éternise ou échoue.
-    Handle(ArretSurDelai) arret;
-    if (delaiMaxSec > 0.0 || annulation)
+    if (g_calculsAbandonnes.load() >= 3)
     {
-        arret = new ArretSurDelai(delaiMaxSec > 0.0 ? delaiMaxSec : 1e9, annulation);
+        // Trop d'anciens calculs sont encore bloqués en arrière-plan : on n'en ajoute pas un autre.
+        journalEtirement("refuse", "trop de calculs bloques en arriere-plan");
+        if (interrompu)
+            *interrompu = true;
+        return forme;
     }
 
     journalEtirement("debut", distance > 0.0 ? "etirement" : "rentree");
-    constexpr double flou = 1e-6;
-    TopoDS_Shape resultat;
-    try
+    const double delai = delaiMaxSec > 0.0 ? delaiMaxSec : 1e9;
+
+    struct Sortie
     {
-        if (distance > 0.0)
-        {
-            // 1) Essai « collage » : en étirant vers l'extérieur, le prisme ne touche normalement la
-            // pièce que par la face de départ (commune aux deux). Ce mode est bien plus rapide et
-            // robuste que la fusion générale sur les faces tangentes aux arrondis, ou séparées de
-            // quelques centièmes de mm. On ne l'accepte que si le volume obtenu est exactement
-            // celui attendu (pièce + prisme) ; sinon on passe à la fusion générale.
+        TopoDS_Shape resultat;
+        bool         interrompu = false;
+    };
+    auto sortie = std::make_shared<Sortie>();
+    const TopoDS_Shape formePrisme = prisme.Shape();
+
+    // L'opération booléenne tourne dans un fil que l'on peut abandonner : OpenCascade ne regarde la
+    // demande d'arrêt qu'à certains moments, et sur des faces tangentes il peut rester très longtemps
+    // sans le faire. Le drapeau d'arrêt appartient au calcul lui-même (il survit à cette fonction).
+    const bool termine = executerAbandonnable(
+        [sortie, forme, formePrisme, distance, delai](const std::shared_ptr<std::atomic<bool>>& arretInterne) {
+            Handle(ArretSurDelai) arret = new ArretSurDelai(delai, arretInterne.get());
+            constexpr double flou = 1e-6;
+            TopoDS_Shape     resultat;
             try
             {
-                BRepAlgoAPI_Fuse collage;
-                TopTools_ListOfShape arguments, outils;
-                arguments.Append(forme);
-                outils.Append(prisme.Shape());
-                collage.SetArguments(arguments);
-                collage.SetTools(outils);
-                collage.SetGlue(BOPAlgo_GlueShift);
-                collage.SetNonDestructive(Standard_True);
-                collage.Build(arret.IsNull() ? Message_ProgressRange() : arret->Start());
-                if (!arret.IsNull() && arret->depasse())
+                if (distance > 0.0)
                 {
-                    if (interrompu)
-                        *interrompu = true;
-                    return forme;
+                    // 1) Essai « collage » : en étirant vers l'extérieur, le prisme ne touche normalement
+                    // la pièce que par la face de départ (commune aux deux). Ce mode est bien plus
+                    // rapide et robuste que la fusion générale sur les faces tangentes aux arrondis, ou
+                    // séparées de quelques centièmes de mm. On ne l'accepte que si le volume obtenu est
+                    // exactement celui attendu (pièce + prisme) ; sinon on passe à la fusion générale.
+                    try
+                    {
+                        BRepAlgoAPI_Fuse     collage;
+                        TopTools_ListOfShape arguments, outils;
+                        arguments.Append(forme);
+                        outils.Append(formePrisme);
+                        collage.SetArguments(arguments);
+                        collage.SetTools(outils);
+                        collage.SetGlue(BOPAlgo_GlueShift);
+                        collage.SetNonDestructive(Standard_True);
+                        collage.Build(arret->Start());
+                        if (arret->depasse())
+                        {
+                            sortie->interrompu = true;
+                            return;
+                        }
+                        if (collage.IsDone() && !collage.Shape().IsNull())
+                        {
+                            GProp_GProps vForme, vPrisme, vResultat;
+                            BRepGProp::VolumeProperties(forme, vForme);
+                            BRepGProp::VolumeProperties(formePrisme, vPrisme);
+                            BRepGProp::VolumeProperties(collage.Shape(), vResultat);
+                            const double attendu = std::abs(vForme.Mass()) + std::abs(vPrisme.Mass());
+                            if (attendu > 0.0
+                                && std::abs(std::abs(vResultat.Mass()) - attendu) <= 1e-6 * attendu)
+                                resultat = collage.Shape();
+                        }
+                    }
+                    catch (const Standard_Failure&)
+                    {
+                        resultat.Nullify();
+                    }
+                    journalEtirement("collage", resultat.IsNull() ? "refuse" : "accepte");
                 }
-                if (collage.IsDone() && !collage.Shape().IsNull())
+
+                if (distance > 0.0 && resultat.IsNull())
                 {
-                    GProp_GProps vForme, vPrisme, vResultat;
-                    BRepGProp::VolumeProperties(forme, vForme);
-                    BRepGProp::VolumeProperties(prisme.Shape(), vPrisme);
-                    BRepGProp::VolumeProperties(collage.Shape(), vResultat);
-                    const double attendu = std::abs(vForme.Mass()) + std::abs(vPrisme.Mass());
-                    if (attendu > 0.0 && std::abs(std::abs(vResultat.Mass()) - attendu) <= 1e-6 * attendu)
-                        resultat = collage.Shape();
+                    BRepAlgoAPI_Fuse     operation;
+                    TopTools_ListOfShape arguments, outils;
+                    arguments.Append(forme);
+                    outils.Append(formePrisme);
+                    operation.SetArguments(arguments);
+                    operation.SetTools(outils);
+                    operation.SetFuzzyValue(flou);
+                    operation.SetNonDestructive(Standard_True); // ne touche pas aux formes d'origine
+                    operation.Build(arret->Start());
+                    if (arret->depasse())
+                    {
+                        sortie->interrompu = true;
+                        return;
+                    }
+                    if (!operation.IsDone())
+                        return;
+                    resultat = operation.Shape();
+                }
+                else if (distance < 0.0)
+                {
+                    BRepAlgoAPI_Cut      operation;
+                    TopTools_ListOfShape arguments, outils;
+                    arguments.Append(forme);
+                    outils.Append(formePrisme);
+                    operation.SetArguments(arguments);
+                    operation.SetTools(outils);
+                    operation.SetFuzzyValue(flou);
+                    operation.SetNonDestructive(Standard_True);
+                    operation.Build(arret->Start());
+                    if (arret->depasse())
+                    {
+                        sortie->interrompu = true;
+                        return;
+                    }
+                    if (!operation.IsDone())
+                        return;
+                    resultat = operation.Shape();
                 }
             }
             catch (const Standard_Failure&)
             {
-                resultat.Nullify();
+                return;
             }
-            journalEtirement("collage", resultat.IsNull() ? "refuse" : "accepte");
-        }
-        if (distance > 0.0 && resultat.IsNull())
-        {
-            BRepAlgoAPI_Fuse operation;
-            TopTools_ListOfShape arguments, outils;
-            arguments.Append(forme);
-            outils.Append(prisme.Shape());
-            operation.SetArguments(arguments);
-            operation.SetTools(outils);
-            operation.SetFuzzyValue(flou);
-            operation.SetNonDestructive(Standard_True); // ne touche pas aux formes d'origine (autre fil)
-            operation.Build(arret.IsNull() ? Message_ProgressRange() : arret->Start());
-            if (!arret.IsNull() && arret->depasse())
-            {
-                if (interrompu)
-                    *interrompu = true;
-                return forme;
-            }
-            if (!operation.IsDone())
-                return forme;
-            resultat = operation.Shape();
-        }
-        else if (distance < 0.0)
-        {
-            BRepAlgoAPI_Cut operation;
-            TopTools_ListOfShape arguments, outils;
-            arguments.Append(forme);
-            outils.Append(prisme.Shape());
-            operation.SetArguments(arguments);
-            operation.SetTools(outils);
-            operation.SetFuzzyValue(flou);
-            operation.SetNonDestructive(Standard_True); // ne touche pas aux formes d'origine (autre fil)
-            operation.Build(arret.IsNull() ? Message_ProgressRange() : arret->Start());
-            if (!arret.IsNull() && arret->depasse())
-            {
-                if (interrompu)
-                    *interrompu = true;
-                return forme;
-            }
-            if (!operation.IsDone())
-                return forme;
-            resultat = operation.Shape();
-        }
-    }
-    catch (const Standard_Failure&)
+            sortie->resultat = resultat;
+        },
+        delai, annulation);
+
+    if (!termine)
     {
+        journalEtirement("operation booleenne", "abandonnee (trop longue ou annulee)");
+        if (interrompu)
+            *interrompu = true;
         return forme;
     }
+    if (sortie->interrompu)
+    {
+        if (interrompu)
+            *interrompu = true;
+        return forme;
+    }
+    const TopoDS_Shape resultat = sortie->resultat;
     if (resultat.IsNull())
         return forme;
     if (apercu)
