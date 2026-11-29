@@ -115,12 +115,10 @@ MainWindow::MainWindow(QWidget* parent)
                 rafraichirEnGardantSelection(pieces);
             });
 
-    // Étirement d'une face à la souris terminé
+    // Étirement d'une face à la souris terminé : la pièce a déjà été recalculée pendant le glissement
     connect(m_vue, &ViewerWidget::etirementTermine, this,
-            [this](int idPiece, const TopoDS_Shape& face, double distance) {
-                m_document.modifier({idPiece}, [face, distance](const TopoDS_Shape& forme) {
-                    return modelisation::etirerFace(forme, face, distance, 30.0);
-                });
+            [this](int idPiece, const TopoDS_Shape&, double, const TopoDS_Shape& resultat) {
+                m_document.modifier({idPiece}, [resultat](const TopoDS_Shape&) { return resultat; });
                 rafraichir();
             });
 

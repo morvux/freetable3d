@@ -14,6 +14,7 @@ set(CMAKE_AUTORCC ON)
 
 # Qt 6 : interface graphique (LGPL)
 find_package(Qt6 REQUIRED COMPONENTS Widgets)
+find_package(Threads REQUIRED)
 
 # OpenCascade : on évite find_package(OpenCASCADE), dont la config Debian
 # exige VTK. On localise directement les en-têtes et les bibliothèques.
@@ -88,7 +89,7 @@ endif()
 target_compile_definitions(freetable3d PRIVATE FREETABLE3D_VERSION="${PROJECT_VERSION}")
 
 target_include_directories(freetable3d PRIVATE ${OCCT_INCLUDE_DIR})
-target_link_libraries(freetable3d PRIVATE Qt6::Widgets ${OCCT_LIBRARIES})
+target_link_libraries(freetable3d PRIVATE Qt6::Widgets Threads::Threads ${OCCT_LIBRARIES})
 
 # --- Installation et paquet Debian (.deb) ---
 include(GNUInstallDirs)

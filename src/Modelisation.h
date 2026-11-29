@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 // Noyau de modélisation : fonctions géométriques OpenCascade, sans aucune
 // dépendance à Qt. Toute la logique « métier » vit ici, pour pouvoir être
 // testée et réutilisée indépendamment de l'interface.
@@ -48,8 +50,10 @@ bool estFacePlane(const TopoDS_Shape& forme);
 // delaiMaxSec > 0 : l'opération (fusion ou coupe) est abandonnée au bout de ce délai, ce qui évite
 // qu'une pièce complexe ou aux faces presque confondues ne fige le logiciel ; la forme est alors
 // retournée inchangée et *interrompu (si fourni) vaut true.
+// annulation (facultatif) : si elle passe à true (depuis un autre fil), l'opération est abandonnée.
 TopoDS_Shape etirerFace(const TopoDS_Shape& forme, const TopoDS_Shape& face, double distance,
-                        double delaiMaxSec = 0.0, bool* interrompu = nullptr);
+                        double delaiMaxSec = 0.0, bool* interrompu = nullptr,
+                        const std::atomic<bool>* annulation = nullptr);
 
 // Descend ou remonte la forme pour que son point le plus bas soit exactement à Z = 0
 // (sur le plateau d'impression).

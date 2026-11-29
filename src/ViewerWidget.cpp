@@ -16,6 +16,7 @@
 #include <QRegularExpression>
 #include <QMouseEvent>
 #include <QObject>
+#include <QPointer>
 #include <QTimer>
 #include <QMoveEvent>
 #include <QWheelEvent>
@@ -27,6 +28,8 @@
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepBndLib.hxx>
+#include <BRepBuilderAPI_Copy.hxx>
+#include <BRepMesh_IncrementalMesh.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakePolygon.hxx>
@@ -719,9 +722,11 @@ bool ViewerWidget::preparerEtirement(const Handle(SelectMgr_EntityOwner)& propri
     m_normaleFace   = normale;
     m_s0            = s0;
     m_distance      = 0.0;
-    m_dureeEtirementMs    = 0;
-    m_rattrapageEtirement = false;
-    m_horlogeEtirement.invalidate();
+    m_distanceCalculee = 0.0;
+    m_formeCalculee.Nullify();
+    m_calculInchange  = false;
+    m_calculInterrompu = false;
+    m_terminaisonDifferee = false;
     return true;
 }
 
@@ -750,32 +755,8 @@ void ViewerWidget::mettreAJourDeplacement(const QPoint& ecran)
                       .arg(n(cibleX), n(cibleY), n(m_dx), n(m_dy)));
 }
 
-void ViewerWidget::mettreAJourEtirement(const QPoint& ecran, bool force)
+void ViewerWidget::mettreAJourEtirement(const QPoint& ecran)
 {
-    m_dernierEcranEtirement = ecran;
-
-    // Pièce complexe : chaque recalcul (fusion/coupe + nettoyage) peut être long. On laisse
-    // l'interface respirer : pas de nouveau calcul avant d'avoir attendu autant que le dernier
-    // a duré. La dernière position est rattrapée par une minuterie, et au relâchement.
-    if (!force && m_horlogeEtirement.isValid() && m_dureeEtirementMs > 30
-        && m_horlogeEtirement.elapsed() < m_dureeEtirementMs)
-    {
-        if (!m_rattrapageEtirement)
-        {
-            m_rattrapageEtirement = true;
-            const int delai = static_cast<int>(m_dureeEtirementMs - m_horlogeEtirement.elapsed()) + 1;
-            QTimer::singleShot(delai, this, [this]() {
-                m_rattrapageEtirement = false;
-                if (m_geste == Geste::Etirement && m_gesteDemarre && !m_objetEtire.IsNull())
-                    mettreAJourEtirement(m_dernierEcranEtirement, true);
-            });
-        }
-        return;
-    }
-
-    QElapsedTimer chrono;
-    chrono.start();
-
     double s = 0.0;
     if (!parametreSurDroite(ecran, m_pointFace, m_normaleFace, s))
         return;
@@ -784,14 +765,115 @@ void ViewerWidget::mettreAJourEtirement(const QPoint& ecran, bool force)
     if (distance == m_distance)
         return; // rien de neuf : on évite de recalculer la pièce
 
+    // On note la valeur voulue ; le calcul (long sur une pièce complexe) tourne dans un fil séparé.
+    // S'il est déjà en cours, la dernière valeur voulue sera calculée dès qu'il aura fini.
     m_distance = distance;
-    // Aperçu : on abandonne un calcul trop long (pièce complexe) plutôt que de figer le logiciel ;
-    // le calcul définitif, au relâchement, dispose d'un délai plus large.
-    bool interrompu = false;
-    const TopoDS_Shape nouvelle =
-        modelisation::etirerFace(m_formeInitiale, m_faceEtiree, distance, force ? 30.0 : 1.5, &interrompu);
-    if (interrompu)
-        emit messageApercu(tr("Aperçu trop long à calculer pour cette pièce : lâchez pour valider l'étirement."));
+    if (!m_calculEtirementEnCours)
+        lancerCalculEtirement();
+}
+
+// Lance, dans un fil séparé, le calcul de la pièce étirée de m_distance. Le fil ne touche à rien
+// d'affiché : il travaille sur des copies et renvoie une forme indépendante, déjà maillée.
+void ViewerWidget::lancerCalculEtirement()
+{
+    if (m_filEtirement.joinable())
+        m_filEtirement.join(); // le fil précédent a fini (son résultat est déjà arrivé)
+
+    m_calculEtirementEnCours = true;
+    const double distance = m_distance;
+    const TopoDS_Shape forme = m_formeInitiale;
+    const TopoDS_Shape face = m_faceEtiree;
+    auto annulation = std::make_shared<std::atomic<bool>>(false);
+    m_annulationEtirement = annulation;
+    QPointer<ViewerWidget> moi(this);
+
+    m_filEtirement = std::thread([moi, annulation, forme, face, distance]() {
+        auto resultat = std::make_shared<CalculEtirement>();
+        resultat->distance = distance;
+        resultat->forme = forme;
+        try
+        {
+            bool interrompu = false;
+            const TopoDS_Shape nouvelle =
+                modelisation::etirerFace(forme, face, distance, 120.0, &interrompu, annulation.get());
+            resultat->interrompu = interrompu;
+            if (interrompu || nouvelle.IsSame(forme))
+            {
+                resultat->inchange = true;
+            }
+            else if (!annulation->load())
+            {
+                // Copie indépendante (aucune face partagée avec ce qui est affiché), puis maillage
+                // ici plutôt que dans la fenêtre principale, qui reste ainsi fluide.
+                BRepBuilderAPI_Copy copie(nouvelle, Standard_True, Standard_False);
+                resultat->forme = copie.Shape();
+                Bnd_Box boite;
+                BRepBndLib::Add(resultat->forme, boite, Standard_False);
+                if (!boite.IsVoid())
+                {
+                    double x0, y0, z0, x1, y1, z1;
+                    boite.Get(x0, y0, z0, x1, y1, z1);
+                    const double taille = std::max({x1 - x0, y1 - y0, z1 - z0});
+                    BRepMesh_IncrementalMesh maillage(resultat->forme, std::max(taille * 0.001, 1e-4),
+                                                      Standard_False, 0.35, Standard_False);
+                }
+            }
+        }
+        catch (...)
+        {
+            resultat->forme = forme;
+            resultat->interrompu = true;
+            resultat->inchange = true;
+        }
+
+        if (moi)
+            QMetaObject::invokeMethod(
+                moi.data(), [moi, resultat]() { if (moi) moi->calculEtirementTermine(resultat); },
+                Qt::QueuedConnection);
+    });
+}
+
+// Dans la fenêtre principale : un calcul vient de finir.
+void ViewerWidget::calculEtirementTermine(const std::shared_ptr<CalculEtirement>& resultat)
+{
+    m_calculEtirementEnCours = false;
+    if (m_objetEtire.IsNull())
+        return; // geste abandonné entre-temps
+
+    m_distanceCalculee = resultat->distance;
+    m_formeCalculee    = resultat->forme;
+    m_calculInchange   = resultat->inchange;
+    m_calculInterrompu = resultat->interrompu;
+    afficherEtirement();
+
+    if (m_distance != m_distanceCalculee)
+        lancerCalculEtirement(); // la souris a bougé pendant le calcul
+    else if (m_terminaisonDifferee)
+        finaliserEtirement();
+}
+
+void ViewerWidget::arreterCalculEtirement()
+{
+    if (m_annulationEtirement)
+        m_annulationEtirement->store(true);
+    if (m_filEtirement.joinable())
+        m_filEtirement.join();
+    m_calculEtirementEnCours = false;
+}
+
+ViewerWidget::~ViewerWidget()
+{
+    arreterCalculEtirement();
+}
+
+// Affiche le résultat du dernier calcul d'étirement (forme, mesure suivie, dimensions).
+void ViewerWidget::afficherEtirement()
+{
+    const TopoDS_Shape nouvelle = m_formeCalculee;
+    const double distance = m_distanceCalculee;
+    if (m_calculInterrompu)
+        emit messageApercu(tr("Calcul trop long ou impossible pour cette pièce avec cette valeur."));
+
     try
     {
         m_objetEtire->SetShape(nouvelle);
@@ -800,6 +882,8 @@ void ViewerWidget::mettreAJourEtirement(const QPoint& ecran, bool force)
     catch (const Standard_Failure&)
     {
         // Forme impossible à afficher : on revient à la pièce d'origine
+        m_calculInchange = true;
+        m_formeCalculee = m_formeInitiale;
         m_objetEtire->SetShape(m_formeInitiale);
         m_contexte->Redisplay(m_objetEtire, true);
         emit messageApercu(tr("Étirement impossible avec cette valeur."));
@@ -820,7 +904,7 @@ void ViewerWidget::mettreAJourEtirement(const QPoint& ecran, bool force)
                 BRepGProp::VolumeProperties(nouvelle, volume);
                 vide = std::abs(volume.Mass()) < 1e-9;
             }
-            impossible = vide || nouvelle.IsSame(m_formeInitiale);
+            impossible = vide || m_calculInchange;
         }
         catch (const Standard_Failure&)
         {
@@ -847,9 +931,8 @@ void ViewerWidget::mettreAJourEtirement(const QPoint& ecran, bool force)
     }
     annoncerGeste(tr("Étirement : %1 mm%2").arg(QString::number(distance, 'f', 2), dimensions));
 
-    m_dureeEtirementMs = chrono.elapsed();
-    m_horlogeEtirement.start();
 }
+
 
 bool ViewerWidget::preparerOrientation()
 {
@@ -944,32 +1027,48 @@ void ViewerWidget::terminerGeste()
     }
     else if (geste == Geste::Etirement)
     {
-        // La dernière position de la souris n'a peut-être pas été calculée (cadence limitée)
-        m_geste = Geste::Etirement;
-        mettreAJourEtirement(m_dernierEcranEtirement, true);
-        m_geste = Geste::Aucun;
-        emit apercuGeste(QString()); // le recalcul vient de réafficher l'aperçu : on le masque
-
-        const Handle(AIS_Shape) objet = m_objetEtire;
-        m_objetEtire.Nullify();
-
-        if (m_distance != 0.0)
+        emit apercuGeste(QString());
+        // Si le dernier calcul n'est pas fini (ou pas à jour), on l'attend : la fenêtre reste
+        // utilisable, et la pièce est validée dès que le résultat arrive.
+        if (m_calculEtirementEnCours || m_distance != m_distanceCalculee)
         {
-            // Les points mesurés décrivent déjà la forme étirée affichée : c'est elle la référence
-            // pour les retrouver dans la pièce que le document va recalculer.
-            if (m_formesMesure.count(m_idEtire) != 0)
-                m_formesMesure[m_idEtire] = objet->Shape();
-            if (m_mesurePerdueGeste) // un point mesuré a disparu, ou les deux se confondent
-                annulerMesurePerdue(pointsMesureConfondus()
-                                        ? tr("Mesure annulée : les deux points sont maintenant confondus.")
-                                        : QString());
-            emit etirementTermine(m_idEtire, m_faceEtiree, m_distance);
+            m_terminaisonDifferee = true;
+            emit messageApercu(tr("Calcul de l'étirement en cours…"));
+            if (!m_calculEtirementEnCours)
+                lancerCalculEtirement();
+            return;
         }
-        else
-        {
-            objet->SetShape(m_formeInitiale);
-            m_contexte->Redisplay(objet, true);
-        }
+        finaliserEtirement();
+    }
+}
+
+void ViewerWidget::finaliserEtirement()
+{
+    m_terminaisonDifferee = false;
+    emit apercuGeste(QString());
+    const Handle(AIS_Shape) objet = m_objetEtire;
+    m_objetEtire.Nullify();
+    if (objet.IsNull())
+        return;
+
+    if (m_distanceCalculee != 0.0 && !m_calculInchange && !m_formeCalculee.IsNull())
+    {
+        // Les points mesurés décrivent déjà la forme étirée affichée : c'est elle la référence
+        // pour les retrouver dans la pièce que le document va recevoir.
+        if (m_formesMesure.count(m_idEtire) != 0)
+            m_formesMesure[m_idEtire] = objet->Shape();
+        if (m_mesurePerdueGeste) // un point mesuré a disparu, ou les deux se confondent
+            annulerMesurePerdue(pointsMesureConfondus()
+                                    ? tr("Mesure annulée : les deux points sont maintenant confondus.")
+                                    : QString());
+        emit etirementTermine(m_idEtire, m_faceEtiree, m_distanceCalculee, m_formeCalculee);
+    }
+    else
+    {
+        objet->SetShape(m_formeInitiale);
+        m_contexte->Redisplay(objet, true);
+        if (m_distanceCalculee != 0.0)
+            emit messageApercu(tr("Étirement non appliqué : calcul trop long ou impossible pour cette pièce."));
     }
 }
 
@@ -1055,6 +1154,8 @@ void ViewerWidget::showEvent(QShowEvent*)
 
 void ViewerWidget::mousePressEvent(QMouseEvent* evenement)
 {
+    if (m_terminaisonDifferee)
+        return; // un étirement est en train d'être validé
     m_ignorerRelache = false;
     if (m_minuterieSurvol)
         m_minuterieSurvol->stop();

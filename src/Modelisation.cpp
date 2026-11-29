@@ -300,15 +300,17 @@ namespace
 class ArretSurDelai : public Message_ProgressIndicator
 {
 public:
-    explicit ArretSurDelai(double secondes)
+    ArretSurDelai(double secondes, const std::atomic<bool>* annulation)
         : m_fin(std::chrono::steady_clock::now()
                 + std::chrono::milliseconds(static_cast<long long>(secondes * 1000.0)))
+        , m_annulation(annulation)
     {
     }
 
     Standard_Boolean UserBreak() override
     {
-        if (!m_depasse && std::chrono::steady_clock::now() > m_fin)
+        if (!m_depasse
+            && (std::chrono::steady_clock::now() > m_fin || (m_annulation && m_annulation->load())))
             m_depasse = true;
         return m_depasse ? Standard_True : Standard_False;
     }
@@ -320,13 +322,14 @@ protected:
 
 private:
     std::chrono::steady_clock::time_point m_fin;
+    const std::atomic<bool>*              m_annulation = nullptr;
     bool                                  m_depasse = false;
 };
 
 } // namespace
 
 TopoDS_Shape etirerFace(const TopoDS_Shape& forme, const TopoDS_Shape& face, double distance,
-                        double delaiMaxSec, bool* interrompu)
+                        double delaiMaxSec, bool* interrompu, const std::atomic<bool>* annulation)
 {
     if (interrompu)
         *interrompu = false;
@@ -348,9 +351,9 @@ TopoDS_Shape etirerFace(const TopoDS_Shape& forme, const TopoDS_Shape& face, dou
     // tolérance floue évite les cas où l'opération s'éternise ou échoue.
     Handle(ArretSurDelai) arret;
     Message_ProgressRange progression;
-    if (delaiMaxSec > 0.0)
+    if (delaiMaxSec > 0.0 || annulation)
     {
-        arret = new ArretSurDelai(delaiMaxSec);
+        arret = new ArretSurDelai(delaiMaxSec > 0.0 ? delaiMaxSec : 1e9, annulation);
         progression = arret->Start();
     }
 
@@ -367,6 +370,7 @@ TopoDS_Shape etirerFace(const TopoDS_Shape& forme, const TopoDS_Shape& face, dou
             operation.SetArguments(arguments);
             operation.SetTools(outils);
             operation.SetFuzzyValue(flou);
+            operation.SetNonDestructive(Standard_True); // ne touche pas aux formes d'origine (autre fil)
             operation.Build(progression);
             if (!arret.IsNull() && arret->depasse())
             {
@@ -387,6 +391,7 @@ TopoDS_Shape etirerFace(const TopoDS_Shape& forme, const TopoDS_Shape& face, dou
             operation.SetArguments(arguments);
             operation.SetTools(outils);
             operation.SetFuzzyValue(flou);
+            operation.SetNonDestructive(Standard_True); // ne touche pas aux formes d'origine (autre fil)
             operation.Build(progression);
             if (!arret.IsNull() && arret->depasse())
             {

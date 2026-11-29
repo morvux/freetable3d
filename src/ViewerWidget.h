@@ -9,8 +9,11 @@
 //  - glisser une FACE PLANE sélectionnée (mode Face) : l'étirer ou la rentrer
 //  - clic droit ou milieu + glisser : déplacer la vue ; molette : zoom
 
+#include <atomic>
 #include <functional>
 #include <map>
+#include <memory>
+#include <thread>
 #include <vector>
 
 #include <QElapsedTimer>
@@ -82,6 +85,7 @@ class ViewerWidget : public QWidget
 
 public:
     explicit ViewerWidget(QWidget* parent = nullptr);
+    ~ViewerWidget() override;
 
     // Reconstruit l'affichage à partir du document (la sélection est effacée).
     void afficherDocument(const Document& document);
@@ -164,7 +168,9 @@ signals:
     void rotationTerminee(const QVector<int>& ids, double rx, double ry, double rz);
 
     // Une face plane vient d'être étirée de « distance » mm (négative = rentrée).
-    void etirementTermine(int idPiece, const TopoDS_Shape& face, double distance);
+    // « resultat » est la pièce déjà recalculée (pendant le glissement, dans un fil séparé).
+    void etirementTermine(int idPiece, const TopoDS_Shape& face, double distance,
+                          const TopoDS_Shape& resultat);
 
     // Texte à afficher pendant un geste (déplacement ou étirement en cours).
     void messageApercu(const QString& message);
@@ -242,8 +248,21 @@ private:
     double aimanterAngle(double degres) const;
     bool preparerEtirement(const Handle(SelectMgr_EntityOwner)& proprietaire);
     void mettreAJourDeplacement(const QPoint& ecran);
-    // force = true : recalcule même si le dernier calcul est trop récent (relâchement, rattrapage)
-    void mettreAJourEtirement(const QPoint& ecran, bool force = false);
+    void mettreAJourEtirement(const QPoint& ecran);
+
+    // Résultat d'un calcul d'étirement (fait dans un fil séparé)
+    struct CalculEtirement
+    {
+        TopoDS_Shape forme;
+        double       distance = 0.0;
+        bool         interrompu = false; // trop long, annulé ou en erreur
+        bool         inchange = false;   // l'opération a échoué : la forme est celle d'origine
+    };
+    void lancerCalculEtirement();
+    void calculEtirementTermine(const std::shared_ptr<CalculEtirement>& resultat);
+    void afficherEtirement();
+    void finaliserEtirement();
+    void arreterCalculEtirement();
     void terminerGeste();
     void annoncerGeste(const QString& texte);
 
@@ -354,11 +373,16 @@ private:
     gp_Vec            m_normaleFace;
     double            m_s0 = 0.0;
     double            m_distance = 0.0;
-    // Cadence de l'étirement : un recalcul de pièce complexe peut durer des centaines de ms
-    QElapsedTimer     m_horlogeEtirement;         // temps écoulé depuis la fin du dernier recalcul
-    qint64            m_dureeEtirementMs = 0;     // durée du dernier recalcul
-    QPoint            m_dernierEcranEtirement;    // dernière position souris reçue
-    bool              m_rattrapageEtirement = false; // un recalcul de rattrapage est programmé
+    // Le recalcul de la pièce se fait dans un fil séparé : la fenêtre reste utilisable même si la
+    // pièce est très chargée. m_distance = valeur voulue ; m_distanceCalculee = valeur du résultat.
+    std::thread                        m_filEtirement;
+    std::shared_ptr<std::atomic<bool>> m_annulationEtirement;
+    bool                               m_calculEtirementEnCours = false;
+    bool                               m_terminaisonDifferee = false; // bouton relâché, résultat attendu
+    double                             m_distanceCalculee = 0.0;
+    TopoDS_Shape                       m_formeCalculee;
+    bool                               m_calculInchange = false;
+    bool                               m_calculInterrompu = false;
 
     // Esquisse
     bool                      m_esquisseActive = false;
