@@ -10,3 +10,4 @@ AppDir/
 build-appimage/
 outils/
 *.AppImage
+etirement.log

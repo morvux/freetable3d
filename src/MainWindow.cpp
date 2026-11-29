@@ -1886,7 +1886,7 @@ void MainWindow::sauvegardeAutomatique()
     // Chemin du projet d'origine (vide s'il n'a jamais été enregistré)
     QFile fichierInfos(infos);
     if (fichierInfos.open(QIODevice::WriteOnly | QIODevice::Truncate))
-        fichierInfos.write(m_chemin.toUtf8());
+        fichierInfos.write((m_chemin + QLatin1Char('\n') + m_nomImporte).toUtf8());
 }
 
 void MainWindow::effacerRecuperation()
@@ -1928,14 +1928,21 @@ void MainWindow::proposerRecuperation()
     }
 
     QString cheminOrigine;
+    QString nomImporte;
     QFile fichierInfos(dossier + QStringLiteral("/recuperation.info"));
     if (fichierInfos.open(QIODevice::ReadOnly))
-        cheminOrigine = QString::fromUtf8(fichierInfos.readAll());
+    {
+        // 1re ligne : chemin du projet ; 2e ligne : nom du fichier STEP importé (projet sans nom)
+        const QStringList lignes = QString::fromUtf8(fichierInfos.readAll()).split(QLatin1Char('\n'));
+        cheminOrigine = lignes.value(0);
+        nomImporte    = lignes.value(1);
+    }
 
     if (m_vue->esquisseActive())
         quitterEsquisse();
     m_document = std::move(charge);
     m_chemin   = cheminOrigine;
+    m_nomImporte = nomImporte;
     rafraichir();
     m_vue->recadrer();
     m_modifie = true; // à enregistrer : la sauvegarde automatique reste en place jusque-là
