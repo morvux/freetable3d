@@ -26,6 +26,10 @@
 #include <BRepBndLib.hxx>
 #include <BRepGProp.hxx>
 #include <BRepBuilderAPI_GTransform.hxx>
+#include <ShapeFix_Shape.hxx>
+#include <Message_ProgressIndicator.hxx>
+#include <Message_ProgressRange.hxx>
+#include <chrono>
 #include <BRepFilletAPI_MakeChamfer.hxx>
 #include <BRepFilletAPI_MakeFillet.hxx>
 #include <Standard_Failure.hxx>
@@ -288,8 +292,44 @@ bool estFacePlane(const TopoDS_Shape& forme)
     return reperFacePlane(forme, point, normale);
 }
 
-TopoDS_Shape etirerFace(const TopoDS_Shape& forme, const TopoDS_Shape& face, double distance)
+namespace
 {
+
+// Indicateur d'avancement qui n'affiche rien mais demande l'arrêt de l'opération OpenCascade
+// quand le délai accordé est dépassé.
+class ArretSurDelai : public Message_ProgressIndicator
+{
+public:
+    explicit ArretSurDelai(double secondes)
+        : m_fin(std::chrono::steady_clock::now()
+                + std::chrono::milliseconds(static_cast<long long>(secondes * 1000.0)))
+    {
+    }
+
+    Standard_Boolean UserBreak() override
+    {
+        if (!m_depasse && std::chrono::steady_clock::now() > m_fin)
+            m_depasse = true;
+        return m_depasse ? Standard_True : Standard_False;
+    }
+
+    bool depasse() const { return m_depasse; }
+
+protected:
+    void Show(const Message_ProgressScope&, const Standard_Boolean) override {}
+
+private:
+    std::chrono::steady_clock::time_point m_fin;
+    bool                                  m_depasse = false;
+};
+
+} // namespace
+
+TopoDS_Shape etirerFace(const TopoDS_Shape& forme, const TopoDS_Shape& face, double distance,
+                        double delaiMaxSec, bool* interrompu)
+{
+    if (interrompu)
+        *interrompu = false;
     if (distance == 0.0)
         return forme;
 
@@ -304,29 +344,101 @@ TopoDS_Shape etirerFace(const TopoDS_Shape& forme, const TopoDS_Shape& face, dou
         return forme;
 
     // ... puis on l'ajoute à la pièce (étirement) ou on le retire (rentrée).
-    TopoDS_Shape resultat;
-    if (distance > 0.0)
+    // Les pièces importées ont souvent des faces décalées de quelques 1e-7 mm : une petite
+    // tolérance floue évite les cas où l'opération s'éternise ou échoue.
+    Handle(ArretSurDelai) arret;
+    Message_ProgressRange progression;
+    if (delaiMaxSec > 0.0)
     {
-        BRepAlgoAPI_Fuse operation(forme, prisme.Shape());
-        if (!operation.IsDone())
-            return forme;
-        resultat = operation.Shape();
+        arret = new ArretSurDelai(delaiMaxSec);
+        progression = arret->Start();
     }
-    else
+
+    constexpr double flou = 1e-6;
+    TopoDS_Shape resultat;
+    try
     {
-        BRepAlgoAPI_Cut operation(forme, prisme.Shape());
-        if (!operation.IsDone())
-            return forme;
-        resultat = operation.Shape();
+        if (distance > 0.0)
+        {
+            BRepAlgoAPI_Fuse operation;
+            TopTools_ListOfShape arguments, outils;
+            arguments.Append(forme);
+            outils.Append(prisme.Shape());
+            operation.SetArguments(arguments);
+            operation.SetTools(outils);
+            operation.SetFuzzyValue(flou);
+            operation.Build(progression);
+            if (!arret.IsNull() && arret->depasse())
+            {
+                if (interrompu)
+                    *interrompu = true;
+                return forme;
+            }
+            if (!operation.IsDone())
+                return forme;
+            resultat = operation.Shape();
+        }
+        else
+        {
+            BRepAlgoAPI_Cut operation;
+            TopTools_ListOfShape arguments, outils;
+            arguments.Append(forme);
+            outils.Append(prisme.Shape());
+            operation.SetArguments(arguments);
+            operation.SetTools(outils);
+            operation.SetFuzzyValue(flou);
+            operation.Build(progression);
+            if (!arret.IsNull() && arret->depasse())
+            {
+                if (interrompu)
+                    *interrompu = true;
+                return forme;
+            }
+            if (!operation.IsDone())
+                return forme;
+            resultat = operation.Shape();
+        }
+    }
+    catch (const Standard_Failure&)
+    {
+        return forme;
     }
     if (resultat.IsNull())
         return forme;
 
     // Fusionne les faces coplanaires créées par l'opération : un cube étiré
     // reste un pavé à six faces.
-    ShapeUpgrade_UnifySameDomain nettoyage(resultat, true, true, true);
-    nettoyage.Build();
-    return nettoyage.Shape();
+    TopoDS_Shape final = resultat;
+    try
+    {
+        ShapeUpgrade_UnifySameDomain nettoyage(resultat, true, true, true);
+        nettoyage.Build();
+        final = nettoyage.Shape();
+    }
+    catch (const Standard_Failure&)
+    {
+        final = resultat;
+    }
+
+    // Garde-fou : une pièce devenue géométriquement invalide (après de nombreuses modifications,
+    // par exemple) ferait échouer ou planter les opérations suivantes et l'affichage. On tente une
+    // réparation ; sinon on refuse l'étirement et on garde la pièce telle qu'elle était.
+    try
+    {
+        if (!BRepCheck_Analyzer(final).IsValid() && BRepCheck_Analyzer(forme).IsValid())
+        {
+            ShapeFix_Shape reparation(final);
+            reparation.Perform();
+            final = reparation.Shape();
+            if (!BRepCheck_Analyzer(final).IsValid())
+                return forme;
+        }
+    }
+    catch (const Standard_Failure&)
+    {
+        return forme;
+    }
+    return final;
 }
 
 TopoDS_Shape poserSurPlateau(const TopoDS_Shape& forme)

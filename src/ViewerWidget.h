@@ -242,7 +242,8 @@ private:
     double aimanterAngle(double degres) const;
     bool preparerEtirement(const Handle(SelectMgr_EntityOwner)& proprietaire);
     void mettreAJourDeplacement(const QPoint& ecran);
-    void mettreAJourEtirement(const QPoint& ecran);
+    // force = true : recalcule même si le dernier calcul est trop récent (relâchement, rattrapage)
+    void mettreAJourEtirement(const QPoint& ecran, bool force = false);
     void terminerGeste();
     void annoncerGeste(const QString& texte);
 
@@ -353,6 +354,11 @@ private:
     gp_Vec            m_normaleFace;
     double            m_s0 = 0.0;
     double            m_distance = 0.0;
+    // Cadence de l'étirement : un recalcul de pièce complexe peut durer des centaines de ms
+    QElapsedTimer     m_horlogeEtirement;         // temps écoulé depuis la fin du dernier recalcul
+    qint64            m_dureeEtirementMs = 0;     // durée du dernier recalcul
+    QPoint            m_dernierEcranEtirement;    // dernière position souris reçue
+    bool              m_rattrapageEtirement = false; // un recalcul de rattrapage est programmé
 
     // Esquisse
     bool                      m_esquisseActive = false;

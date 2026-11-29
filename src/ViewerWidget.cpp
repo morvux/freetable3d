@@ -719,6 +719,9 @@ bool ViewerWidget::preparerEtirement(const Handle(SelectMgr_EntityOwner)& propri
     m_normaleFace   = normale;
     m_s0            = s0;
     m_distance      = 0.0;
+    m_dureeEtirementMs    = 0;
+    m_rattrapageEtirement = false;
+    m_horlogeEtirement.invalidate();
     return true;
 }
 
@@ -747,8 +750,32 @@ void ViewerWidget::mettreAJourDeplacement(const QPoint& ecran)
                       .arg(n(cibleX), n(cibleY), n(m_dx), n(m_dy)));
 }
 
-void ViewerWidget::mettreAJourEtirement(const QPoint& ecran)
+void ViewerWidget::mettreAJourEtirement(const QPoint& ecran, bool force)
 {
+    m_dernierEcranEtirement = ecran;
+
+    // Pièce complexe : chaque recalcul (fusion/coupe + nettoyage) peut être long. On laisse
+    // l'interface respirer : pas de nouveau calcul avant d'avoir attendu autant que le dernier
+    // a duré. La dernière position est rattrapée par une minuterie, et au relâchement.
+    if (!force && m_horlogeEtirement.isValid() && m_dureeEtirementMs > 30
+        && m_horlogeEtirement.elapsed() < m_dureeEtirementMs)
+    {
+        if (!m_rattrapageEtirement)
+        {
+            m_rattrapageEtirement = true;
+            const int delai = static_cast<int>(m_dureeEtirementMs - m_horlogeEtirement.elapsed()) + 1;
+            QTimer::singleShot(delai, this, [this]() {
+                m_rattrapageEtirement = false;
+                if (m_geste == Geste::Etirement && m_gesteDemarre && !m_objetEtire.IsNull())
+                    mettreAJourEtirement(m_dernierEcranEtirement, true);
+            });
+        }
+        return;
+    }
+
+    QElapsedTimer chrono;
+    chrono.start();
+
     double s = 0.0;
     if (!parametreSurDroite(ecran, m_pointFace, m_normaleFace, s))
         return;
@@ -758,9 +785,26 @@ void ViewerWidget::mettreAJourEtirement(const QPoint& ecran)
         return; // rien de neuf : on évite de recalculer la pièce
 
     m_distance = distance;
-    const TopoDS_Shape nouvelle = modelisation::etirerFace(m_formeInitiale, m_faceEtiree, distance);
-    m_objetEtire->SetShape(nouvelle);
-    m_contexte->Redisplay(m_objetEtire, true);
+    // Aperçu : on abandonne un calcul trop long (pièce complexe) plutôt que de figer le logiciel ;
+    // le calcul définitif, au relâchement, dispose d'un délai plus large.
+    bool interrompu = false;
+    const TopoDS_Shape nouvelle =
+        modelisation::etirerFace(m_formeInitiale, m_faceEtiree, distance, force ? 30.0 : 1.5, &interrompu);
+    if (interrompu)
+        emit messageApercu(tr("Aperçu trop long à calculer pour cette pièce : lâchez pour valider l'étirement."));
+    try
+    {
+        m_objetEtire->SetShape(nouvelle);
+        m_contexte->Redisplay(m_objetEtire, true);
+    }
+    catch (const Standard_Failure&)
+    {
+        // Forme impossible à afficher : on revient à la pièce d'origine
+        m_objetEtire->SetShape(m_formeInitiale);
+        m_contexte->Redisplay(m_objetEtire, true);
+        emit messageApercu(tr("Étirement impossible avec cette valeur."));
+        return;
+    }
 
     // Mesure en cours : l'étirement est-il impossible (échec de l'opération, ou pièce écrasée au-delà
     // de son épaisseur) ? On ne touche pas à l'affichage de la pièce, on prévient seulement la mesure.
@@ -802,6 +846,9 @@ void ViewerWidget::mettreAJourEtirement(const QPoint& ecran)
                           .arg(QString::number(e[0], 'f', 2), QString::number(e[1], 'f', 2));
     }
     annoncerGeste(tr("Étirement : %1 mm%2").arg(QString::number(distance, 'f', 2), dimensions));
+
+    m_dureeEtirementMs = chrono.elapsed();
+    m_horlogeEtirement.start();
 }
 
 bool ViewerWidget::preparerOrientation()
@@ -897,6 +944,12 @@ void ViewerWidget::terminerGeste()
     }
     else if (geste == Geste::Etirement)
     {
+        // La dernière position de la souris n'a peut-être pas été calculée (cadence limitée)
+        m_geste = Geste::Etirement;
+        mettreAJourEtirement(m_dernierEcranEtirement, true);
+        m_geste = Geste::Aucun;
+        emit apercuGeste(QString()); // le recalcul vient de réafficher l'aperçu : on le masque
+
         const Handle(AIS_Shape) objet = m_objetEtire;
         m_objetEtire.Nullify();
 

@@ -119,7 +119,7 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_vue, &ViewerWidget::etirementTermine, this,
             [this](int idPiece, const TopoDS_Shape& face, double distance) {
                 m_document.modifier({idPiece}, [face, distance](const TopoDS_Shape& forme) {
-                    return modelisation::etirerFace(forme, face, distance);
+                    return modelisation::etirerFace(forme, face, distance, 30.0);
                 });
                 rafraichir();
             });
@@ -1616,7 +1616,7 @@ void MainWindow::etirerFace()
     const int idPiece = selection.front().idPiece;
     const TopoDS_Shape face = selection.front().forme;
     m_document.modifier({idPiece}, [face, distance](const TopoDS_Shape& forme) {
-        return modelisation::etirerFace(forme, face, distance);
+        return modelisation::etirerFace(forme, face, distance, 30.0);
     });
     rafraichir();
 }

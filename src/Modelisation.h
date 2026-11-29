@@ -45,7 +45,11 @@ bool estFacePlane(const TopoDS_Shape& forme);
 // distance > 0 : la pièce s'allonge vers l'extérieur ; distance < 0 : la face rentre
 // dans la pièce. Retourne la forme inchangée si l'opération échoue.
 // La face doit appartenir à la forme.
-TopoDS_Shape etirerFace(const TopoDS_Shape& forme, const TopoDS_Shape& face, double distance);
+// delaiMaxSec > 0 : l'opération (fusion ou coupe) est abandonnée au bout de ce délai, ce qui évite
+// qu'une pièce complexe ou aux faces presque confondues ne fige le logiciel ; la forme est alors
+// retournée inchangée et *interrompu (si fourni) vaut true.
+TopoDS_Shape etirerFace(const TopoDS_Shape& forme, const TopoDS_Shape& face, double distance,
+                        double delaiMaxSec = 0.0, bool* interrompu = nullptr);
 
 // Descend ou remonte la forme pour que son point le plus bas soit exactement à Z = 0
 // (sur le plateau d'impression).
