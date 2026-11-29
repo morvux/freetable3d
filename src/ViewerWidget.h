@@ -202,6 +202,11 @@ protected:
 
 private:
     QPoint versPixels(const QPointF& logique) const;
+public:
+    // Zone de l'écran (coordonnées globales) occupée par la mesure entre deux points : trait, repères
+    // et valeur. Rectangle vide s'il n'y a pas de mesure visible.
+    QRect zoneMesureEcran() const;
+private:
 
     struct ObjetAffiche
     {
@@ -334,6 +339,7 @@ private:
     void    actualiserMesure(const Document& document);
     void    memoriserPositionsMesure();
     void    suivreMesureRigide();
+    void    suivreMesureApercu(double distance);
     void    suivreMesureEtirement(const TopoDS_Shape& nouvelle, double distance, bool impossible);
     QString texteMesure(const gp_Pnt& a, const gp_Pnt& b, bool detail) const;
     static QString nomAccroche(ancrage::Genre genre);

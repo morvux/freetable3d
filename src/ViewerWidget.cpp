@@ -828,6 +828,9 @@ void ViewerWidget::afficherPrismeEtirement(double distance)
         m_affichageCalcule = false;
     }
 
+    // La mesure suit tout de suite la face étirée (sans attendre le calcul de la pièce).
+    suivreMesureApercu(distance);
+
     if (distance == 0.0)
     {
         retirerPrismeEtirement();
@@ -848,6 +851,8 @@ void ViewerWidget::afficherPrismeEtirement(double distance)
             m_apercuPrisme = new AIS_Shape(prisme.Shape());
             if (exterieur)
             {
+                // Exactement le style des pièces (matière, couleur, arêtes sombres) : quand la vraie
+                // pièce remplace le prisme, rien ne doit changer d'aspect.
                 m_apercuPrisme->SetMaterial(Graphic3d_NameOfMaterial_Plastified);
                 m_apercuPrisme->SetColor(Quantity_Color(0.62, 0.70, 0.80, Quantity_TOC_RGB));
             }
@@ -857,6 +862,9 @@ void ViewerWidget::afficherPrismeEtirement(double distance)
                 m_apercuPrisme->SetColor(Quantity_Color(0.9, 0.25, 0.2, Quantity_TOC_RGB));
                 m_apercuPrisme->SetTransparency(0.45);
             }
+            m_apercuPrisme->Attributes()->SetFaceBoundaryDraw(true);
+            m_apercuPrisme->Attributes()->SetFaceBoundaryAspect(
+                new Prs3d_LineAspect(Quantity_NOC_BLACK, Aspect_TOL_SOLID, 1.5));
             m_contexte->Display(m_apercuPrisme, AIS_Shaded, -1, false);
         }
         else
@@ -1055,9 +1063,11 @@ void ViewerWidget::afficherEtirement()
 
     try
     {
+        // Prisme retiré et pièce remplacée dans la même image (une seule mise à jour de la vue) :
+        // sinon les deux se superposent un instant et les faces coïncidentes clignotent.
+        retirerPrismeEtirement();
         m_objetEtire->SetShape(nouvelle);
-        m_contexte->Redisplay(m_objetEtire, true);
-        retirerPrismeEtirement(); // la vraie pièce remplace l'aperçu du prisme
+        m_contexte->Redisplay(m_objetEtire, false);
         m_affichageCalcule = true;
         modelisation::journalEtirement("affichage", "forme redessinee");
     }
@@ -1345,6 +1355,28 @@ QPoint ViewerWidget::versPixels(const QPointF& logique) const
     // logiques. Les deux diffèrent dès que l'affichage Windows est à 125 %, 150 %...
     const qreal f = devicePixelRatioF();
     return QPoint(qRound(logique.x() * f), qRound(logique.y() * f));
+}
+
+QRect ViewerWidget::zoneMesureEcran() const
+{
+    if (m_ancragesMesure.size() < 2 || m_mesurePerdueGeste || m_vue.IsNull())
+        return QRect();
+
+    const qreal f = devicePixelRatioF();
+    auto versLocal = [this, f](const gp_Pnt& p) {
+        Standard_Integer px = 0, py = 0;
+        m_vue->Convert(p.X(), p.Y(), p.Z(), px, py);
+        return QPoint(qRound(px / f), qRound(py / f));
+    };
+    const QPoint a = versLocal(m_ancragesMesure[0].position);
+    const QPoint b = versLocal(m_ancragesMesure[1].position);
+    const QPoint milieu = (a + b) / 2;
+
+    // Le trait et ses deux repères, plus la valeur : écrite près du milieu, un peu au-dessus
+    QRect zone = QRect(a, b).normalized();
+    zone = zone.united(QRect(milieu.x() - 120, milieu.y() - 60, 240, 80));
+    zone.adjust(-10, -10, 10, 10);
+    return QRect(mapToGlobal(zone.topLeft()), zone.size());
 }
 
 void ViewerWidget::resizeEvent(QResizeEvent*)
@@ -3006,6 +3038,30 @@ void ViewerWidget::suivreMesureEtirement(const TopoDS_Shape& nouvelle, double di
             perdu = true;
     }
     m_mesurePerdueGeste = perdu || pointsMesureConfondus();
+    redessinerMesure();
+}
+
+// Pendant le geste : les points de mesure situés sur la face étirée la suivent immédiatement
+// (déplacés de « distance » le long de la normale) ; les autres restent en place. Le calcul exact,
+// qui suit les éléments de la pièce recalculée, reprend la main quand la pièce est prête.
+void ViewerWidget::suivreMesureApercu(double distance)
+{
+    if (m_ancragesMesure.empty() || m_positionsAvantGeste.size() != m_ancragesMesure.size()
+        || m_ancragesAvantGeste.size() != m_ancragesMesure.size())
+        return;
+
+    const gp_Vec decalage = m_normaleFace.Multiplied(distance);
+    for (std::size_t i = 0; i < m_ancragesMesure.size(); ++i)
+    {
+        if (m_ancragesAvantGeste[i].idPiece != m_idEtire)
+            continue;
+        ancrage::Ancrage a = m_ancragesAvantGeste[i];
+        const double hauteur = gp_Vec(m_pointFace, m_positionsAvantGeste[i]).Dot(m_normaleFace);
+        a.position = std::abs(hauteur) < 1e-6 ? m_positionsAvantGeste[i].Translated(decalage)
+                                              : m_positionsAvantGeste[i];
+        m_ancragesMesure[i] = a;
+    }
+    m_mesurePerdueGeste = false;
     redessinerMesure();
 }
 

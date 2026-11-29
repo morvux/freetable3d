@@ -184,9 +184,50 @@ MainWindow::MainWindow(QWidget* parent)
     // Valeurs affichées près du curseur pendant un geste à la souris
     connect(m_vue, &ViewerWidget::apercuGeste, this, [this](const QString& texte) {
         if (texte.isEmpty())
+        {
             QToolTip::hideText();
-        else
-            QToolTip::showText(QCursor::pos() + QPoint(20, 24), texte, m_vue);
+            return;
+        }
+
+        // L'infobulle ne doit jamais recouvrir la mesure entre deux points : on la décale du côté du
+        // curseur où il y a de la place (qui ne chevauche ni le trait, ni les repères, ni la valeur).
+        const QPoint curseur = QCursor::pos();
+        const QRect  mesure  = m_vue->zoneMesureEcran();
+        QPoint       placement = curseur + QPoint(20, 24);
+        if (!mesure.isNull())
+        {
+            // Taille approximative de l'infobulle (texte sur plusieurs lignes + marges)
+            const QFontMetrics fm(QToolTip::font());
+            const QSize taille = fm.size(0, texte) + QSize(16, 12);
+            const QRect vue(m_vue->mapToGlobal(QPoint(0, 0)), m_vue->size());
+
+            const int e = 18; // écart avec le curseur et avec la mesure
+            const QPoint candidats[] = {
+                curseur + QPoint(e, e),                                  // en bas à droite
+                curseur + QPoint(e, -taille.height() - e),               // en haut à droite
+                curseur + QPoint(-taille.width() - e, e),                // en bas à gauche
+                curseur + QPoint(-taille.width() - e, -taille.height() - e), // en haut à gauche
+                QPoint(mesure.right() + e, curseur.y()),                 // à droite de la mesure
+                QPoint(mesure.left() - taille.width() - e, curseur.y()), // à gauche de la mesure
+                QPoint(curseur.x(), mesure.bottom() + e),                // sous la mesure
+                QPoint(curseur.x(), mesure.top() - taille.height() - e), // au-dessus de la mesure
+            };
+            bool trouve = false;
+            for (const QPoint& coin : candidats)
+            {
+                const QRect tip(coin, taille);
+                if (vue.contains(tip) && !tip.intersects(mesure))
+                {
+                    placement = coin;
+                    trouve = true;
+                    break;
+                }
+            }
+            if (!trouve)
+                placement = curseur + QPoint(e, e);
+        }
+        // Qt place le coin de l'infobulle à (2, 16) pixels du point donné
+        QToolTip::showText(placement - QPoint(2, 16), texte, m_vue);
     });
 
     // Calcul long (étirement d'une pièce complexe) : message au centre de la vue 3D
