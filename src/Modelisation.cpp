@@ -327,15 +327,37 @@ namespace
 // nombreuses opérations, qui empêchent sinon cette fusion.
 TopoDS_Shape unifierMemeDomaine(const TopoDS_Shape& forme, bool concatenerBSplines = true)
 {
-    ShapeUpgrade_UnifySameDomain nettoyage(forme, Standard_True, Standard_True, concatenerBSplines);
-    nettoyage.SetLinearTolerance(1e-5);
-    nettoyage.SetAngularTolerance(1e-5);
-    nettoyage.Build();
-    return nettoyage.Shape();
+    // Tolérances par défaut d'OpenCascade (1e-7) : avec des tolérances plus larges, la fusion de
+    // faces de ShapeUpgrade_UnifySameDomain s'est arrêtée net (SIGABRT dans IntUnifyFaces) sur une
+    // pièce importée puis étirée plusieurs fois. Une erreur de ce genre ne peut pas être attrapée.
+    //
+    // En cas d'échec ou de résultat invalide, la forme d'origine est rendue telle quelle : une pièce
+    // un peu moins « propre » vaut mieux qu'une exception ou une pièce abîmée. Une pièce déjà invalide
+    // n'est pas nettoyée du tout : c'est là que la fusion de faces est la plus fragile.
+    try
+    {
+        if (forme.IsNull() || !BRepCheck_Analyzer(forme).IsValid())
+            return forme;
+        ShapeUpgrade_UnifySameDomain nettoyage(forme, Standard_True, Standard_True, concatenerBSplines);
+        nettoyage.Build();
+        const TopoDS_Shape resultat = nettoyage.Shape();
+        if (resultat.IsNull())
+            return forme;
+        if (!BRepCheck_Analyzer(resultat).IsValid())
+            return forme;
+        return resultat;
+    }
+    catch (const Standard_Failure&)
+    {
+        return forme;
+    }
 }
 
 // Nombre d'opérations booléennes abandonnées qui tournent encore en arrière-plan.
 std::atomic<int> g_calculsAbandonnes{0};
+
+std::function<void()> g_rappelAttente;
+std::thread::id       g_filRappel;
 
 // Exécute `travail` dans un fil à part et attend sa fin au plus `delaiSec` secondes (ou jusqu'à ce que
 // `annulation` passe à true). Retourne true si le travail a fini à temps. Sinon le fil est abandonné :
@@ -383,6 +405,12 @@ bool executerAbandonnable(std::function<void(const std::shared_ptr<std::atomic<b
         if (std::chrono::steady_clock::now() >= limite)
             break;
         etat->signal.wait_for(garde, std::chrono::milliseconds(30));
+        if (g_rappelAttente && std::this_thread::get_id() == g_filRappel && !etat->fini)
+        {
+            garde.unlock();
+            try { g_rappelAttente(); } catch (...) {}
+            garde.lock();
+        }
     }
     if (etat->fini)
         return true;
@@ -390,6 +418,37 @@ bool executerAbandonnable(std::function<void(const std::shared_ptr<std::atomic<b
     ++g_calculsAbandonnes;
     arretInterne->store(true);
     return false;
+}
+
+// Nettoyage des faces (UnifySameDomain) sous surveillance : non interruptible, il peut s'éterniser
+// sur certaines pièces. Il travaille sur une copie, dans un fil que l'on abandonne après `delaiSec` ;
+// dans ce cas la forme est rendue telle quelle (valide, avec quelques faces coplanaires non fusionnées).
+TopoDS_Shape unifierSurveille(const TopoDS_Shape& forme, double delaiSec = 8.0)
+{
+    if (forme.IsNull() || g_calculsAbandonnes.load() >= 3)
+        return forme;
+    auto entree = std::make_shared<TopoDS_Shape>();
+    auto sortie = std::make_shared<TopoDS_Shape>();
+    try
+    {
+        BRepBuilderAPI_Copy copie(forme, Standard_True, Standard_False);
+        *entree = copie.Shape();
+    }
+    catch (const Standard_Failure&)
+    {
+        *entree = forme;
+    }
+    const bool termine = executerAbandonnable(
+        [entree, sortie](const std::shared_ptr<std::atomic<bool>>&) {
+            *sortie = unifierMemeDomaine(*entree, false);
+        },
+        delaiSec, nullptr);
+    if (!termine || sortie->IsNull())
+    {
+        journalEtirement("nettoyage des faces", "abandonne (trop long)");
+        return forme;
+    }
+    return *sortie;
 }
 
 class ArretSurDelai : public Message_ProgressIndicator
@@ -593,6 +652,12 @@ TopoDS_Shape etirerFace(const TopoDS_Shape& forme, const TopoDS_Shape& face, dou
 
 // Deuxième moitié de l'étirement : fusion des faces coplanaires et vérification du résultat brut
 // de l'opération booléenne. Séparée pour pouvoir la refaire seule sur un aperçu déjà calculé.
+void definirRappelAttente(std::function<void()> rappel)
+{
+    g_rappelAttente = std::move(rappel);
+    g_filRappel = std::this_thread::get_id();
+}
+
 TopoDS_Shape nettoyerEtirement(const TopoDS_Shape& forme, const TopoDS_Shape& resultat, bool* interrompu,
                                const std::atomic<bool>* annulation)
 {
@@ -1344,7 +1409,7 @@ bool allongerSelonAxe(TopoDS_Shape& forme, int axe, double delta)
     if (resultat.IsNull())
         return false;
 
-    forme = unifierMemeDomaine(resultat);
+    forme = unifierSurveille(resultat);
     return true;
 }
 
@@ -1482,40 +1547,77 @@ bool booleen(const TopoDS_Shape& base, const std::vector<TopoDS_Shape>& outils,
 
     for (const TopoDS_Shape& outil : outils)
     {
+        // Sur des pièces importées ou très modifiées, OpenCascade peut lever une exception ou ne
+        // jamais finir : l'opération tourne donc dans un fil qu'on peut abandonner (25 s au plus),
+        // avec une petite tolérance d'abord (rattrape les écarts de ~1e-7 mm), puis sans.
         TopoDS_Shape suivant;
-        switch (operation)
+        for (const double flou : {1e-6, 0.0})
         {
-        case OperationBooleenne::Union:
-        {
-            BRepAlgoAPI_Fuse op(courant, outil);
-            if (!op.IsDone()) return false;
-            suivant = op.Shape();
-            break;
+            if (!suivant.IsNull())
+                break;
+            auto                sortie = std::make_shared<TopoDS_Shape>();
+            const TopoDS_Shape  a = courant;
+            const TopoDS_Shape  b = outil;
+            const bool termine = executerAbandonnable(
+                [sortie, a, b, operation, flou](const std::shared_ptr<std::atomic<bool>>& arretInterne) {
+                    Handle(ArretSurDelai) arret = new ArretSurDelai(25.0, arretInterne.get());
+                    try
+                    {
+                        TopTools_ListOfShape arguments, outilsListe;
+                        arguments.Append(a);
+                        outilsListe.Append(b);
+                        auto lancer = [&](auto& op) {
+                            op.SetArguments(arguments);
+                            op.SetTools(outilsListe);
+                            if (flou > 0.0)
+                                op.SetFuzzyValue(flou);
+                            op.SetNonDestructive(Standard_True);
+                            op.Build(arret->Start());
+                            if (!arret->depasse() && op.IsDone())
+                                *sortie = op.Shape();
+                        };
+                        switch (operation)
+                        {
+                        case OperationBooleenne::Union:
+                        {
+                            BRepAlgoAPI_Fuse op;
+                            lancer(op);
+                            break;
+                        }
+                        case OperationBooleenne::Soustraction:
+                        {
+                            BRepAlgoAPI_Cut op;
+                            lancer(op);
+                            break;
+                        }
+                        case OperationBooleenne::Intersection:
+                        {
+                            BRepAlgoAPI_Common op;
+                            lancer(op);
+                            break;
+                        }
+                        }
+                    }
+                    catch (const Standard_Failure&)
+                    {
+                        sortie->Nullify();
+                    }
+                },
+                25.0, nullptr);
+            if (!termine)
+                return false; // trop long : abandonné
+            suivant = *sortie;
+            // Un résultat sans aucun solide (pièces qui ne se touchent pas, tout soustrait...) est un échec.
+            if (!suivant.IsNull() && !TopExp_Explorer(suivant, TopAbs_SOLID).More())
+                suivant.Nullify();
         }
-        case OperationBooleenne::Soustraction:
-        {
-            BRepAlgoAPI_Cut op(courant, outil);
-            if (!op.IsDone()) return false;
-            suivant = op.Shape();
-            break;
-        }
-        case OperationBooleenne::Intersection:
-        {
-            BRepAlgoAPI_Common op(courant, outil);
-            if (!op.IsDone()) return false;
-            suivant = op.Shape();
-            break;
-        }
-        }
-
-        // Un résultat sans aucun solide (pièces qui ne se touchent pas, tout soustrait...) est un échec.
-        if (suivant.IsNull() || !TopExp_Explorer(suivant, TopAbs_SOLID).More())
+        if (suivant.IsNull())
             return false;
         courant = suivant;
     }
 
     // Fusionne les faces coplanaires issues de l'opération
-    resultat = unifierMemeDomaine(courant);
+    resultat = unifierSurveille(courant);
     return !resultat.IsNull();
 }
 
@@ -1633,7 +1735,7 @@ bool extruderProfils(const std::vector<TopoDS_Shape>& faces, const gp_Vec& vecte
         if (courant.IsNull() || !TopExp_Explorer(courant, TopAbs_SOLID).More())
             return false;
 
-        resultat = unifierMemeDomaine(courant);
+        resultat = unifierSurveille(courant);
     }
     catch (const Standard_Failure&)
     {

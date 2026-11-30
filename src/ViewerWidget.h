@@ -285,6 +285,9 @@ private:
     void placerPointEsquisse(const QPoint& ecran);
     void mettreAJourApercu(const gp_Pnt2d& uv);
     void effacerApercu();
+    // Aimantation du polygone : accroche aux sommets existants, alignements, angles.
+    gp_Pnt2d aimanterPolygone(const QPoint& ecran, const gp_Pnt2d& brut);
+    std::vector<gp_Pnt2d> pointsRemarquables() const;
     void ajouterProfil(const TopoDS_Wire& contour, const Profil& description);
     void fermerPolygone();
     void mettreAJourAffichageEsquisse();
@@ -423,6 +426,12 @@ private:
     Handle(SelectMgr_EntityOwner) m_dernierSurvol; // dernier élément survolé (pour limiter les redessins)
     bool                      m_ignorerRelache = false;
     Handle(AIS_Shape)         m_objetApercu;
+    Handle(AIS_Shape)         m_objetGuide;      // ligne pointillée d'alignement
+    Handle(AIS_Point)         m_marqueurAimant;  // sommet accroché
+    int                       m_typeAimant = 0;  // 0 aucun, 1 sommet, 2 alignement, 3 angle
+    bool                      m_aimantFermeture = false;
+    QString                   m_indiceAimant;
+    std::vector<gp_Pnt2d>     m_guidesAimant;    // paires de points (début, fin)
     QString                   m_saisie;     // cotes tapées au clavier
     gp_Pnt2d                  m_dernierUV;  // dernière position de la souris dans le plan
     QLabel*                   m_bulle = nullptr;

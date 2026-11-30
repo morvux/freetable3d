@@ -12,6 +12,8 @@
 #include <QSpinBox>
 #include <QLabel>
 #include <QApplication>
+#include <QEventLoop>
+#include <functional>
 #include <QLocale>
 #include <QDoubleSpinBox>
 #include <QSettings>
@@ -71,6 +73,13 @@ namespace
 // Petite bulle « Calcul en cours… » : pastille entièrement arrondie, dégradé sombre, légère ombre
 // et cercle de progression qui tourne. Fenêtre flottante à fond transparent ; elle laisse passer
 // la souris et ne prend jamais le focus.
+// Fin automatique d'un calcul bloquant (bulle masquée, même en cas de retour anticipé)
+struct FinCalcul
+{
+    std::function<void()> fin;
+    ~FinCalcul() { if (fin) fin(); }
+};
+
 class BulleCalcul : public QWidget
 {
 public:
@@ -231,20 +240,16 @@ MainWindow::MainWindow(QWidget* parent)
     });
 
     // Calcul long (étirement d'une pièce complexe) : message au centre de la vue 3D
-    connect(m_vue, &ViewerWidget::calculLent, this, [this](bool actif) {
-        if (!m_etiquetteCalcul)
-        {
-            m_etiquetteCalcul = new BulleCalcul(this);
-        }
-        if (!actif)
-        {
-            m_etiquetteCalcul->hide();
+    connect(m_vue, &ViewerWidget::calculLent, this, [this](bool actif) { montrerCalcul(actif); });
+
+    // Calculs faits sur le fil de l'interface (booléennes, congés...) : si ça dure, on affiche la
+    // bulle « Calcul en cours… » et on garde l'interface vivante (sans accepter de clics).
+    modelisation::definirRappelAttente([this]() {
+        if (!m_attenteActive)
             return;
-        }
-        const QPoint centre = m_vue->mapToGlobal(m_vue->rect().center());
-        m_etiquetteCalcul->move(centre - QPoint(m_etiquetteCalcul->width() / 2, m_etiquetteCalcul->height() / 2));
-        m_etiquetteCalcul->show();
-        m_etiquetteCalcul->raise();
+        if (m_debutAttente.elapsed() > 300 && (!m_etiquetteCalcul || !m_etiquetteCalcul->isVisible()))
+            montrerCalcul(true);
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 10);
     });
 
     // Déplacement à la souris terminé : on l'enregistre dans le document (annulable)
@@ -719,6 +724,21 @@ void MainWindow::surDimensionsDemandees(double x, double y, double z)
     rafraichirEnGardantSelection(ids);
 }
 
+void MainWindow::montrerCalcul(bool actif)
+{
+    if (!m_etiquetteCalcul)
+        m_etiquetteCalcul = new BulleCalcul(this);
+    if (!actif)
+    {
+        m_etiquetteCalcul->hide();
+        return;
+    }
+    const QPoint centre = m_vue->mapToGlobal(m_vue->rect().center());
+    m_etiquetteCalcul->move(centre - QPoint(m_etiquetteCalcul->width() / 2, m_etiquetteCalcul->height() / 2));
+    m_etiquetteCalcul->show();
+    m_etiquetteCalcul->raise();
+}
+
 void MainWindow::operationBooleenne(modelisation::OperationBooleenne operation)
 {
     const std::vector<int> ids = idsSelectionnes();
@@ -761,8 +781,12 @@ void MainWindow::operationBooleenne(modelisation::OperationBooleenne operation)
     }
 
     TopoDS_Shape resultat;
+    m_attenteActive = true;
+    m_debutAttente.start();
+    FinCalcul finCalcul{[this]() { m_attenteActive = false; montrerCalcul(false); }};
     if (!base || !modelisation::booleen(base->forme, outils, operation, resultat))
     {
+        finCalcul.fin(); // bulle masquée avant tout message d'erreur
         QMessageBox::warning(
             this, tr("Combiner des pièces"),
             tr("L'opération n'a donné aucun solide. Vérifiez que les pièces se chevauchent "
@@ -809,8 +833,12 @@ void MainWindow::congeOuChanfrein(bool chanfrein)
 
     const Piece* piece = m_document.trouver(ids.front());
     TopoDS_Shape resultat;
+    m_attenteActive = true;
+    m_debutAttente.start();
+    FinCalcul finCalcul{[this]() { m_attenteActive = false; montrerCalcul(false); }};
     if (!piece || !modelisation::congeOuChanfrein(piece->forme, aretes, distance, chanfrein, resultat))
     {
+        finCalcul.fin(); // bulle masquée avant tout message d'erreur
         QMessageBox::warning(
             this, titre,
             tr("L'opération a échoué : la valeur est probablement trop grande pour ces arêtes. "
@@ -977,8 +1005,12 @@ void MainWindow::extruderEsquisse()
     TopoDS_Shape resultat;
     const auto type = genre == 1 ? modelisation::OperationBooleenne::Union
                                  : modelisation::OperationBooleenne::Soustraction;
+    m_attenteActive = true;
+    m_debutAttente.start();
+    FinCalcul finCalcul{[this]() { m_attenteActive = false; montrerCalcul(false); }};
     if (!base || !modelisation::booleen(base->forme, {prisme}, type, resultat))
     {
+        finCalcul.fin(); // bulle masquée avant tout message d'erreur
         QMessageBox::warning(this, tr("Extruder"),
                              tr("L'opération n'a donné aucun solide. Vérifiez que l'extrusion touche la pièce "
                                 "(pour creuser : le sens est opposé à la normale du plan)."));
@@ -1195,8 +1227,12 @@ void MainWindow::eviderSelection()
 
     const Piece* piece = m_document.trouver(ids.front());
     TopoDS_Shape resultat;
+    m_attenteActive = true;
+    m_debutAttente.start();
+    FinCalcul finCalcul{[this]() { m_attenteActive = false; montrerCalcul(false); }};
     if (!piece || !modelisation::evider(piece->forme, faces, epaisseur, resultat))
     {
+        finCalcul.fin(); // bulle masquée avant tout message d'erreur
         QMessageBox::warning(this, tr("Évider"),
                              tr("L'évidement a échoué : l'épaisseur est probablement trop grande pour "
                                 "cette pièce. Essayez une valeur plus petite."));
@@ -1266,10 +1302,14 @@ void MainWindow::percerTrou()
     const Piece* piece = m_document.trouver(idPiece);
     TopoDS_Shape resultat;
     std::string raison;
+    m_attenteActive = true;
+    m_debutAttente.start();
+    FinCalcul finCalcul{[this]() { m_attenteActive = false; montrerCalcul(false); }};
     if (!piece || !modelisation::percer(piece->forme, face, diametre->value(),
                                         traversant->isChecked() ? 0.0 : profondeur->value(),
                                         decalU->value(), decalV->value(), resultat, &raison))
     {
+        finCalcul.fin(); // bulle masquée avant tout message d'erreur
         QMessageBox::warning(this, tr("Percer un trou"),
                              tr("Le perçage a échoué : %1.").arg(QCoreApplication::translate("Modelisation", raison.c_str())));
         return;

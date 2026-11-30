@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 
 // Noyau de modélisation : fonctions géométriques OpenCascade, sans aucune
 // dépendance à Qt. Toute la logique « métier » vit ici, pour pouvoir être
@@ -45,6 +46,11 @@ bool estFacePlane(const TopoDS_Shape& forme);
 
 // Message de diagnostic horodaté (actif si FREETABLE3D_DEBUG_ETIREMENT est définie).
 void journalEtirement(const char* etape, const char* detail);
+
+// Fonction appelée régulièrement (~30 ms) pendant qu'un calcul long attend, uniquement depuis le
+// fil qui l'a enregistrée (le fil de l'interface) : elle sert à garder l'interface vivante
+// et à afficher « Calcul en cours… ».
+void definirRappelAttente(std::function<void()> rappel);
 
 // « Presser-tirer » : déplace une face plane le long de sa normale.
 // distance > 0 : la pièce s'allonge vers l'extérieur ; distance < 0 : la face rentre

@@ -1,11 +1,17 @@
 // FreeTable3D : point d'entrée.
 
 #include <QApplication>
+#include <QMessageBox>
 #include <QColor>
 #include <QIcon>
 #include <QPalette>
 #include <QStyleFactory>
 #include <QtGlobal>
+
+#include <cstdio>
+#include <exception>
+
+#include <Standard_Failure.hxx>
 
 #include "Icones.h"
 #include "Traduction.h"
@@ -82,6 +88,48 @@ void appliquerTheme(QApplication& application)
     )");
 }
 
+// Filet de sécurité : une exception d'OpenCascade (ou de la bibliothèque standard) qui échappe à un
+// traitement d'événement faisait quitter brutalement le logiciel. Elle est maintenant interceptée :
+// on prévient, et le travail en cours n'est pas perdu.
+class Application : public QApplication
+{
+public:
+    using QApplication::QApplication;
+
+    bool notify(QObject* destinataire, QEvent* evenement) override
+    {
+        try
+        {
+            return QApplication::notify(destinataire, evenement);
+        }
+        catch (const Standard_Failure& e)
+        {
+            signaler(QString::fromUtf8(e.GetMessageString() ? e.GetMessageString() : "erreur de géométrie"));
+        }
+        catch (const std::exception& e)
+        {
+            signaler(QString::fromUtf8(e.what()));
+        }
+        return false;
+    }
+
+private:
+    void signaler(const QString& detail)
+    {
+        std::fprintf(stderr, "[erreur] exception interceptée : %s\n", detail.toUtf8().constData());
+        if (m_enCours)
+            return;
+        m_enCours = true;
+        QMessageBox::warning(nullptr, tr("FreeTable3D"),
+                             tr("Cette opération a échoué sur cette pièce (%1).\n"
+                                "La pièce n'a pas été modifiée. Pensez à enregistrer votre travail.")
+                                 .arg(detail));
+        m_enCours = false;
+    }
+
+    bool m_enCours = false;
+};
+
 } // namespace
 
 int main(int argc, char* argv[])
@@ -91,7 +139,7 @@ int main(int argc, char* argv[])
     qputenv("QT_QPA_PLATFORM", "xcb");
 #endif
 
-    QApplication application(argc, argv);
+    Application application(argc, argv);
     application.setApplicationName("FreeTable3D");
     application.setOrganizationName("FreeTable3D");
     application.setDesktopFileName("freetable3d");

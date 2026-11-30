@@ -1497,12 +1497,22 @@ void ViewerWidget::mouseMoveEvent(QMouseEvent* evenement)
             gp_Pnt2d uv;
             if (pointSurEsquisse(position, uv))
             {
-                m_dernierUV = uv;
                 gp_Pnt2d saisi;
                 if (!m_saisie.isEmpty() && pointDepuisSaisie(saisi))
+                {
+                    m_dernierUV = uv;
+                    m_typeAimant = 0;
                     mettreAJourApercu(saisi);
+                }
                 else
+                {
+                    if (m_outilEsquisse == OutilEsquisse::Polygone)
+                        uv = aimanterPolygone(position, uv);
+                    else
+                        m_typeAimant = 0;
+                    m_dernierUV = uv;
                     mettreAJourApercu(uv);
+                }
             }
         }
         else
@@ -1974,6 +1984,206 @@ void ViewerWidget::effacerApercu()
         m_contexte->Remove(m_objetApercu, false);
         m_objetApercu.Nullify();
     }
+    if (!m_objetGuide.IsNull())
+    {
+        m_contexte->Remove(m_objetGuide, false);
+        m_objetGuide.Nullify();
+    }
+    if (!m_marqueurAimant.IsNull())
+    {
+        m_contexte->Remove(m_marqueurAimant, false);
+        m_marqueurAimant.Nullify();
+    }
+}
+
+// Points auxquels le polygone en cours peut s'accrocher : sommets déjà posés,
+// sommets / centres des profils terminés et origine de l'esquisse.
+std::vector<gp_Pnt2d> ViewerWidget::pointsRemarquables() const
+{
+    std::vector<gp_Pnt2d> pts;
+    for (const Profil& p : m_descriptions)
+    {
+        const std::vector<double>& v = p.v;
+        switch (p.type)
+        {
+        case TypeProfil::Rectangle:
+            if (v.size() >= 4)
+            {
+                pts.emplace_back(v[0], v[1]);
+                pts.emplace_back(v[0] + v[2], v[1]);
+                pts.emplace_back(v[0] + v[2], v[1] + v[3]);
+                pts.emplace_back(v[0], v[1] + v[3]);
+                pts.emplace_back(v[0] + v[2] * 0.5, v[1] + v[3] * 0.5);
+            }
+            break;
+        case TypeProfil::Cercle:
+            if (v.size() >= 3)
+            {
+                pts.emplace_back(v[0], v[1]);
+                pts.emplace_back(v[0] + v[2], v[1]);
+                pts.emplace_back(v[0] - v[2], v[1]);
+                pts.emplace_back(v[0], v[1] + v[2]);
+                pts.emplace_back(v[0], v[1] - v[2]);
+            }
+            break;
+        case TypeProfil::Polygone:
+            for (std::size_t i = 0; i + 1 < v.size(); i += 2)
+                pts.emplace_back(v[i], v[i + 1]);
+            break;
+        }
+    }
+    pts.emplace_back(0.0, 0.0);
+    return pts;
+}
+
+// Corrige la position brute de la souris pour le tracé d'un polygone.
+// Priorités : 1) sommet existant (surtout le 1er, pour fermer) ; 2) alignement en X et/ou Y
+// avec un point existant ; 3) direction « ronde » du nouveau côté (multiples du pas d'angle,
+// parallèle ou perpendiculaire au côté précédent), longueur arrondie au dixième de mm.
+// La zone d'accroche est mesurée en pixels : elle reste la même quel que soit le zoom.
+gp_Pnt2d ViewerWidget::aimanterPolygone(const QPoint& ecran, const gp_Pnt2d& brut)
+{
+    m_typeAimant = 0;
+    m_aimantFermeture = false;
+    m_indiceAimant.clear();
+    m_guidesAimant.clear();
+
+    // Taille d'un pixel en mm dans le plan d'esquisse
+    double mmParPixel = 0.0;
+    {
+        gp_Pnt2d a, b;
+        const QPoint voisin = ecran + QPoint(20, 0);
+        if (pointSurEsquisse(ecran, a) && pointSurEsquisse(voisin, b))
+            mmParPixel = a.Distance(b) / 20.0;
+    }
+    if (mmParPixel <= 1e-9)
+        return brut;
+    const double rayon = 12.0 * mmParPixel; // zone d'accroche aux points
+    const double bande = 7.0 * mmParPixel;  // zone d'accroche aux alignements / angles
+
+    const std::vector<gp_Pnt2d>& enCours = m_pointsEnCours;
+
+    // 1) Sommets
+    //    a) fermeture sur le 1er sommet (zone un peu plus large)
+    if (enCours.size() >= 3 && enCours.front().Distance(brut) <= rayon * 1.5)
+    {
+        m_typeAimant = 1;
+        m_aimantFermeture = true;
+        m_indiceAimant = QObject::tr("Fermer le polygone");
+        return enCours.front();
+    }
+    //    b) autres sommets
+    std::vector<gp_Pnt2d> candidats = pointsRemarquables();
+    for (std::size_t i = 0; i < enCours.size(); ++i)
+        candidats.push_back(enCours[i]);
+
+    const gp_Pnt2d* meilleur = nullptr;
+    double          meilleureDistance = rayon;
+    for (const gp_Pnt2d& p : candidats)
+    {
+        const double d = p.Distance(brut);
+        if (d <= meilleureDistance)
+        {
+            meilleureDistance = d;
+            meilleur = &p;
+        }
+    }
+    if (meilleur)
+    {
+        m_typeAimant = 1;
+        m_indiceAimant = QObject::tr("Sommet existant");
+        return *meilleur;
+    }
+
+    // 2) Alignements avec les points existants
+    double  dxMin = bande, dyMin = bande;
+    const gp_Pnt2d* alignX = nullptr; // point dont on reprend X
+    const gp_Pnt2d* alignY = nullptr;
+    for (const gp_Pnt2d& p : candidats)
+    {
+        const double dx = std::abs(p.X() - brut.X());
+        const double dy = std::abs(p.Y() - brut.Y());
+        if (dx < dxMin) { dxMin = dx; alignX = &p; }
+        if (dy < dyMin) { dyMin = dy; alignY = &p; }
+    }
+    if (alignX || alignY)
+    {
+        gp_Pnt2d resultat = brut;
+        if (alignX) resultat.SetX(alignX->X());
+        if (alignY) resultat.SetY(alignY->Y());
+        // Sans alignement dans l'autre direction, on garde le dixième de mm (déjà appliqué)
+        m_typeAimant = 2;
+        if (alignX && alignY) m_indiceAimant = QObject::tr("Aligné en X et en Y");
+        else if (alignX)      m_indiceAimant = QObject::tr("Aligné en X (vertical)");
+        else                  m_indiceAimant = QObject::tr("Aligné en Y (horizontal)");
+        if (alignX) { m_guidesAimant.push_back(*alignX); m_guidesAimant.push_back(resultat); }
+        if (alignY) { m_guidesAimant.push_back(*alignY); m_guidesAimant.push_back(resultat); }
+        return resultat;
+    }
+
+    // 3) Direction « ronde » du nouveau côté
+    if (!enCours.empty())
+    {
+        const gp_Pnt2d& depart = enCours.back();
+        const double dx = brut.X() - depart.X();
+        const double dy = brut.Y() - depart.Y();
+        const double longueur = std::hypot(dx, dy);
+        if (longueur > 4.0 * mmParPixel)
+        {
+            const double pi = 3.14159265358979323846;
+            const double pas = (m_pasAngle > 0.0 ? m_pasAngle : 15.0) * pi / 180.0;
+            const double angle = std::atan2(dy, dx);
+
+            std::vector<std::pair<double, QString>> directions;
+            const int nombrePas = static_cast<int>(std::round(2.0 * pi / pas));
+            for (int k = 0; k < nombrePas; ++k)
+                directions.emplace_back(k * pas, QObject::tr("Angle %1°")
+                                        .arg(QLocale().toString(k * pas * 180.0 / pi, 'f', 0)));
+            if (enCours.size() >= 2)
+            {
+                const gp_Pnt2d& avant = enCours[enCours.size() - 2];
+                const double prec = std::atan2(depart.Y() - avant.Y(), depart.X() - avant.X());
+                directions.emplace_back(prec,              QObject::tr("Parallèle au côté précédent"));
+                directions.emplace_back(prec + pi,         QObject::tr("Parallèle au côté précédent"));
+                directions.emplace_back(prec + pi / 2.0,   QObject::tr("Perpendiculaire au côté précédent"));
+                directions.emplace_back(prec - pi / 2.0,   QObject::tr("Perpendiculaire au côté précédent"));
+            }
+
+            double ecartMin = bande;
+            double angleRetenu = 0.0;
+            QString texte;
+            bool trouve = false;
+            for (const auto& d : directions)
+            {
+                // distance de la souris à la demi-droite
+                const double ux = std::cos(d.first), uy = std::sin(d.first);
+                const double proj = dx * ux + dy * uy;
+                if (proj <= 0.0)
+                    continue;
+                const double ecart = std::abs(-dx * uy + dy * ux);
+                if (ecart < ecartMin)
+                {
+                    ecartMin = ecart;
+                    angleRetenu = d.first;
+                    texte = d.second;
+                    trouve = true;
+                }
+            }
+            if (trouve)
+            {
+                const double ux = std::cos(angleRetenu), uy = std::sin(angleRetenu);
+                double l = dx * ux + dy * uy;
+                l = std::max(0.1, std::round(l * 10.0) / 10.0);
+                gp_Pnt2d resultat(depart.X() + l * ux, depart.Y() + l * uy);
+                m_typeAimant = 3;
+                m_indiceAimant = texte;
+                m_guidesAimant.push_back(depart);
+                m_guidesAimant.push_back(resultat);
+                return resultat;
+            }
+        }
+    }
+    return brut;
 }
 
 void ViewerWidget::mettreAJourApercu(const gp_Pnt2d& uv)
@@ -2010,6 +2220,8 @@ void ViewerWidget::mettreAJourApercu(const gp_Pnt2d& uv)
                 bulle = QObject::tr("Longueur %1 mm · angle %2°").arg(n(dernier.Distance(uv)), n(angle));
             }
             bulle += QStringLiteral("\n") + QObject::tr("X %1 · Y %2").arg(n(uv.X()), n(uv.Y()));
+            if (m_typeAimant != 0 && !m_indiceAimant.isEmpty())
+                bulle += QStringLiteral("\n● ") + m_indiceAimant;
             afficherBulle(bulle);
         }
         if (m_outilEsquisse == OutilEsquisse::Rectangle)
@@ -2030,6 +2242,37 @@ void ViewerWidget::mettreAJourApercu(const gp_Pnt2d& uv)
         afficherBulle(QObject::tr("X %1 · Y %2").arg(lieu.toString(uv.X(), 'f', 2), lieu.toString(uv.Y(), 'f', 2)));
         emit messageApercu(QObject::tr("Esquisse : position (%1 ; %2) mm")
                                .arg(lieu.toString(uv.X(), 'f', 2), lieu.toString(uv.Y(), 'f', 2)));
+    }
+    // Retour visuel de l'aimantation (polygone)
+    if (m_outilEsquisse == OutilEsquisse::Polygone && m_typeAimant != 0)
+    {
+        if (!m_guidesAimant.empty())
+        {
+            BRep_Builder constructeur;
+            TopoDS_Compound guides;
+            constructeur.MakeCompound(guides);
+            bool vide = true;
+            for (std::size_t i = 0; i + 1 < m_guidesAimant.size(); i += 2)
+            {
+                const gp_Pnt a = point3D(m_guidesAimant[i]);
+                const gp_Pnt b = point3D(m_guidesAimant[i + 1]);
+                if (a.Distance(b) < 1e-6)
+                    continue;
+                constructeur.Add(guides, BRepBuilderAPI_MakeEdge(a, b).Edge());
+                vide = false;
+            }
+            if (!vide)
+            {
+                m_objetGuide = new AIS_Shape(guides);
+                m_objetGuide->SetColor(Quantity_Color(0.1, 0.75, 0.95, Quantity_TOC_RGB));
+                m_objetGuide->SetWidth(1.5);
+                m_contexte->Display(m_objetGuide, AIS_WireFrame, -1, false);
+                m_objetGuide->Attributes()->WireAspect()->SetTypeOfLine(Aspect_TOL_DASH);
+                m_contexte->SetZLayer(m_objetGuide, Graphic3d_ZLayerId_Topmost);
+            }
+        }
+        if (m_typeAimant == 1)
+            afficherMarqueur(m_marqueurAimant, point3D(uv), Quantity_Color(0.1, 0.85, 0.2, Quantity_TOC_RGB));
     }
     m_contexte->UpdateCurrentViewer();
 }
@@ -2072,10 +2315,22 @@ void ViewerWidget::placerPointEsquisse(const QPoint& ecran)
     if (!pointSurEsquisse(ecran, uv))
         return;
 
-    m_dernierUV = uv;
     gp_Pnt2d saisi;
-    if (!m_saisie.isEmpty() && pointDepuisSaisie(saisi))
+    const bool saisieClavier = !m_saisie.isEmpty() && pointDepuisSaisie(saisi);
+    if (saisieClavier)
         uv = saisi;
+    else if (m_outilEsquisse == OutilEsquisse::Polygone)
+        uv = aimanterPolygone(ecran, uv);
+    m_dernierUV = uv;
+    const bool fermeture = !saisieClavier && m_aimantFermeture;
+    m_typeAimant = 0;
+    m_aimantFermeture = false;
+    if (fermeture && m_outilEsquisse == OutilEsquisse::Polygone && m_pointsEnCours.size() >= 3)
+    {
+        m_saisie.clear();
+        fermerPolygone();
+        return;
+    }
     validerPointEsquisse(uv);
 }
 
@@ -2526,6 +2781,7 @@ bool ViewerWidget::pointDepuisSaisie(gp_Pnt2d& uv) const
 void ViewerWidget::rafraichirApercuSaisie()
 {
     gp_Pnt2d saisi;
+    m_typeAimant = 0;
     if (pointDepuisSaisie(saisi))
         mettreAJourApercu(saisi);
 
