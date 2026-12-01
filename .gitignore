@@ -12,3 +12,4 @@ outils/
 *.AppImage
 etirement.log
 journal_*.log
+build-tests/

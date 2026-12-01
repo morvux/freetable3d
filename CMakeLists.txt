@@ -91,6 +91,24 @@ target_compile_definitions(freetable3d PRIVATE FREETABLE3D_VERSION="${PROJECT_VE
 target_include_directories(freetable3d PRIVATE ${OCCT_INCLUDE_DIR})
 target_link_libraries(freetable3d PRIVATE Qt6::Widgets Threads::Threads ${OCCT_LIBRARIES})
 
+# --- Tests automatiques du noyau (sans interface graphique) ---
+#   cmake -B build -DFREETABLE3D_TESTS=ON && cmake --build build -j && ctest --test-dir build --output-on-failure
+option(FREETABLE3D_TESTS "Compiler les tests automatiques du noyau" OFF)
+if(FREETABLE3D_TESTS)
+    enable_testing()
+    add_executable(test_noyau
+        tests/test_noyau.cpp
+        src/Modelisation.h
+        src/Modelisation.cpp
+        src/Document.h
+        src/Document.cpp
+        src/AncragesMesure.h
+        src/AncragesMesure.cpp)
+    target_include_directories(test_noyau PRIVATE ${OCCT_INCLUDE_DIR})
+    target_link_libraries(test_noyau PRIVATE Threads::Threads ${OCCT_LIBRARIES})
+    add_test(NAME noyau COMMAND test_noyau)
+endif()
+
 # --- Installation et paquet Debian (.deb) ---
 include(GNUInstallDirs)
 install(TARGETS freetable3d RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

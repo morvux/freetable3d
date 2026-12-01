@@ -6,7 +6,9 @@
 //
 // Chaque test affiche OK ou ÉCHEC ; le programme rend un code d'erreur non nul s'il y a un échec.
 
+#include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
@@ -438,6 +440,155 @@ void testAncragesMesure()
     VERIF(perdu.genre == ancrage::Genre::Libre);
 }
 
+// Définit (ou retire, si valeur == nullptr) une variable d'environnement, sous Linux comme sous Windows.
+void definirEnv(const char* nom, const char* valeur)
+{
+#ifdef _WIN32
+    _putenv_s(nom, valeur ? valeur : "");
+#else
+    if (valeur)
+        setenv(nom, valeur, 1);
+    else
+        unsetenv(nom);
+#endif
+}
+
+// Étirements successifs sur plusieurs faces d'un cube : il doit rester un pavé à six faces
+// (le nettoyage local des faces ne doit rien laisser de coupé).
+void testEtirementsSuccessifs()
+{
+    TopoDS_Shape forme = modelisation::creerCube(10.0, 10.0, 10.0, 0.0, 0.0, 0.0);
+
+    forme = modelisation::etirerFace(forme, faceDirigee(forme, 0, 0, 1), 5.0);
+    VERIF(compter(forme, TopAbs_FACE) == 6);
+    PROCHE(volumeDe(forme), 1500.0, 1e-3);
+
+    forme = modelisation::etirerFace(forme, faceDirigee(forme, 1, 0, 0), 3.0);
+    VERIF(compter(forme, TopAbs_FACE) == 6);
+    PROCHE(volumeDe(forme), 1950.0, 1e-3);
+
+    forme = modelisation::etirerFace(forme, faceDirigee(forme, 0, 1, 0), 2.0);
+    VERIF(compter(forme, TopAbs_FACE) == 6);
+    PROCHE(volumeDe(forme), 2340.0, 1e-3);
+
+    // Rentrées
+    forme = modelisation::etirerFace(forme, faceDirigee(forme, 0, 0, 1), -4.0);
+    VERIF(compter(forme, TopAbs_FACE) == 6);
+    PROCHE(volumeDe(forme), 13.0 * 12.0 * 11.0, 1e-3);
+    VERIF(modelisation::verifier(forme).valide);
+}
+
+// Étirement d'une pièce percée : volume exact, pièce valide, et même nombre de faces avec le
+// nettoyage local (par défaut) et avec le nettoyage complet.
+void testEtirementPieceTrouee()
+{
+    const TopoDS_Shape cube = modelisation::creerCube(20.0, 20.0, 10.0, 0.0, 0.0, 0.0);
+    TopoDS_Shape       perce;
+    VERIF(modelisation::percer(cube, faceDirigee(cube, 0, 0, 1), 6.0, 0.0, 0.0, 0.0, perce));
+
+    definirEnv("FREETABLE3D_NETTOYAGE_COMPLET", nullptr);
+    const TopoDS_Shape local = modelisation::etirerFace(perce, faceDirigee(perce, 0, 1, 0), 5.0);
+    definirEnv("FREETABLE3D_NETTOYAGE_COMPLET", "1");
+    const TopoDS_Shape complet = modelisation::etirerFace(perce, faceDirigee(perce, 0, 1, 0), 5.0);
+    definirEnv("FREETABLE3D_NETTOYAGE_COMPLET", nullptr);
+
+    const double attendu = 20.0 * 25.0 * 10.0 - kPi * 9.0 * 10.0;
+    PROCHE(volumeDe(local), attendu, 0.5);
+    PROCHE(volumeDe(complet), attendu, 0.5);
+    VERIF(modelisation::verifier(local).valide);
+    VERIF(compter(local, TopAbs_FACE) == compter(complet, TopAbs_FACE));
+}
+
+// Soustraction / union / intersection d'un objet entièrement contenu dans un autre.
+void testBooleensObjetInclus()
+{
+    const TopoDS_Shape grand = modelisation::creerCube(20.0, 20.0, 20.0, 0.0, 0.0, 0.0);
+    const TopoDS_Shape petit = modelisation::creerCube(10.0, 10.0, 10.0, 5.0, 5.0, 5.0);
+
+    TopoDS_Shape r;
+    VERIF(modelisation::booleen(grand, {petit}, modelisation::OperationBooleenne::Soustraction, r));
+    PROCHE(volumeDe(r), 7000.0, 1e-3);
+    VERIF(modelisation::verifier(r).valide);
+    VERIF(compter(r, TopAbs_FACE) == 12); // 6 faces extérieures + 6 faces de la cavité
+
+    VERIF(modelisation::booleen(grand, {petit}, modelisation::OperationBooleenne::Union, r));
+    PROCHE(volumeDe(r), 8000.0, 1e-3);
+    VERIF(compter(r, TopAbs_FACE) == 6);
+
+    VERIF(modelisation::booleen(grand, {petit}, modelisation::OperationBooleenne::Intersection, r));
+    PROCHE(volumeDe(r), 1000.0, 1e-3);
+}
+
+// Extrusion négative (poche) : un profil extrudé vers l'intérieur puis soustrait.
+void testExtrusionNegative()
+{
+    const TopoDS_Shape grand = modelisation::creerCube(20.0, 20.0, 20.0, 0.0, 0.0, 0.0);
+    const TopoDS_Shape plaque = modelisation::creerCube(10.0, 10.0, 1.0, 5.0, 5.0, 20.0);
+    const TopoDS_Shape profil = faceDirigee(plaque, 0, 0, -1); // face à z = 20
+    VERIF(!profil.IsNull());
+
+    TopoDS_Shape prisme;
+    VERIF(modelisation::extruderProfils({profil}, gp_Vec(0.0, 0.0, -5.0), prisme));
+
+    TopoDS_Shape r;
+    VERIF(modelisation::booleen(grand, {prisme}, modelisation::OperationBooleenne::Soustraction, r));
+    PROCHE(volumeDe(r), 8000.0 - 500.0, 1e-3);
+    VERIF(modelisation::verifier(r).valide);
+    VERIF(compter(r, TopAbs_FACE) == 11); // 6 + 4 parois + 1 fond de poche
+}
+
+// Scénario qui a fait planter le logiciel : pièce importée en STEP, étirée sur plusieurs faces,
+// puis poche (extrusion négative) sur le dessus.
+void testScenarioImportEtirementsPoche()
+{
+    const TopoDS_Shape cube = modelisation::creerCube(20.0, 20.0, 10.0, 0.0, 0.0, 0.0);
+    TopoDS_Shape       perce;
+    VERIF(modelisation::percer(cube, faceDirigee(cube, 0, 0, 1), 6.0, 0.0, 0.0, 0.0, perce));
+
+    const std::string step = fichierTemporaire("freetable3d_test_scenario.step");
+    VERIF(modelisation::exporterSTEP({perce}, {"Piece"}, step));
+    std::vector<modelisation::PieceImportee> pieces;
+    VERIF(modelisation::importerSTEP(step, pieces));
+    std::filesystem::remove(step);
+    VERIF(pieces.size() == 1);
+    if (pieces.size() != 1)
+        return;
+
+    TopoDS_Shape forme = pieces[0].forme;
+    forme = modelisation::etirerFace(forme, faceDirigee(forme, 0, 0, 1), 3.0);
+    forme = modelisation::etirerFace(forme, faceDirigee(forme, 1, 0, 0), 2.0);
+    forme = modelisation::etirerFace(forme, faceDirigee(forme, 0, 1, 0), -1.0);
+    VERIF(modelisation::verifier(forme).valide);
+    const double avant = volumeDe(forme);
+    const double zmax = modelisation::mesurer(forme).zmax;
+
+    const TopoDS_Shape plaque = modelisation::creerCube(5.0, 5.0, 1.0, 13.0, 2.0, zmax);
+    const TopoDS_Shape profil = faceDirigee(plaque, 0, 0, -1);
+    TopoDS_Shape       prisme, r;
+    VERIF(modelisation::extruderProfils({profil}, gp_Vec(0.0, 0.0, -2.0), prisme));
+    VERIF(modelisation::booleen(forme, {prisme}, modelisation::OperationBooleenne::Soustraction, r));
+    PROCHE(volumeDe(r), avant - 5.0 * 5.0 * 2.0, 0.5);
+    VERIF(modelisation::verifier(r).valide);
+}
+
+// Annulation : une demande d'annulation déjà posée ne doit ni bloquer ni planter ; si le calcul
+// aboutit quand même, son résultat doit être correct.
+void testAnnulationBooleen()
+{
+    const TopoDS_Shape a = modelisation::creerCube(10.0, 10.0, 10.0, 0.0, 0.0, 0.0);
+    const TopoDS_Shape b = modelisation::creerCube(10.0, 10.0, 10.0, 5.0, 0.0, 0.0);
+
+    std::atomic<bool> annulation{true};
+    TopoDS_Shape      r;
+    if (modelisation::booleen(a, {b}, modelisation::OperationBooleenne::Union, r, &annulation))
+        PROCHE(volumeDe(r), 1500.0, 1e-3);
+
+    // Sans annulation, le même appel réussit
+    std::atomic<bool> non{false};
+    VERIF(modelisation::booleen(a, {b}, modelisation::OperationBooleenne::Union, r, &non));
+    PROCHE(volumeDe(r), 1500.0, 1e-3);
+}
+
 struct Test
 {
     const char* nom;
@@ -461,6 +612,12 @@ int main()
         {"export / import STL et STEP", testEchangeFichiers},
         {"document : annuler, rétablir, enregistrer", testDocument},
         {"ancrages de mesure", testAncragesMesure},
+        {"étirements successifs (pavé à six faces)", testEtirementsSuccessifs},
+        {"étirement d'une pièce percée (nettoyage local = complet)", testEtirementPieceTrouee},
+        {"booléennes : objet inclus dans un autre", testBooleensObjetInclus},
+        {"extrusion négative (poche)", testExtrusionNegative},
+        {"scénario import STEP, étirements, poche", testScenarioImportEtirementsPoche},
+        {"annulation d'une booléenne", testAnnulationBooleen},
     };
 
     int testsEnEchec = 0;
