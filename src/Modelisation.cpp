@@ -33,6 +33,8 @@
 #include <mutex>
 #include <thread>
 #include <memory>
+#include <string>
+#include <unordered_map>
 #include <BRepBuilderAPI_Copy.hxx>
 #include <functional>
 #include <atomic>
@@ -46,6 +48,9 @@
 #include <Standard_Failure.hxx>
 #include <TopExp.hxx>
 #include <TopTools_IndexedMapOfShape.hxx>
+#include <TopTools_MapOfShape.hxx>
+#include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
+#include <memory>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepLib.hxx>
 #include <BRepClass_FaceClassifier.hxx>
@@ -325,7 +330,8 @@ namespace
 // alignés bout à bout, deux arcs d'un même cercle...) et, si demandé, les B-splines successives.
 // Une petite tolérance rattrape les écarts de quelques 1e-6 mm des pièces importées ou issues de
 // nombreuses opérations, qui empêchent sinon cette fusion.
-TopoDS_Shape unifierMemeDomaine(const TopoDS_Shape& forme, bool concatenerBSplines = true)
+TopoDS_Shape unifierMemeDomaine(const TopoDS_Shape& forme, bool concatenerBSplines = true,
+                                const TopTools_MapOfShape* aConserver = nullptr)
 {
     // Tolérances par défaut d'OpenCascade (1e-7) : avec des tolérances plus larges, la fusion de
     // faces de ShapeUpgrade_UnifySameDomain s'est arrêtée net (SIGABRT dans IntUnifyFaces) sur une
@@ -339,6 +345,10 @@ TopoDS_Shape unifierMemeDomaine(const TopoDS_Shape& forme, bool concatenerBSplin
         if (forme.IsNull() || !BRepCheck_Analyzer(forme).IsValid())
             return forme;
         ShapeUpgrade_UnifySameDomain nettoyage(forme, Standard_True, Standard_True, concatenerBSplines);
+        // Nettoyage local : arêtes et sommets entourés uniquement de faces inchangées sont
+        // « gardés », ce qui interdit toute fusion à cet endroit. Seule la zone modifiée est traitée.
+        if (aConserver && aConserver->Extent() > 0)
+            nettoyage.KeepShapes(*aConserver);
         nettoyage.Build();
         const TopoDS_Shape resultat = nettoyage.Shape();
         if (resultat.IsNull())
@@ -420,35 +430,198 @@ bool executerAbandonnable(std::function<void(const std::shared_ptr<std::atomic<b
     return false;
 }
 
-// Nettoyage des faces (UnifySameDomain) sous surveillance : non interruptible, il peut s'éterniser
-// sur certaines pièces. Il travaille sur une copie, dans un fil que l'on abandonne après `delaiSec` ;
-// dans ce cas la forme est rendue telle quelle (valide, avec quelques faces coplanaires non fusionnées).
-TopoDS_Shape unifierSurveille(const TopoDS_Shape& forme, double delaiSec = 8.0)
+// Copie de travail de `resultat` + ensemble des arêtes/sommets à ne pas fusionner (ceux qui ne
+// touchent que des faces déjà présentes dans `avant`). Si les faces inchangées ne sont pas
+// reconnues (l'opération a tout recréé), l'ensemble reste vide : nettoyage complet, comme avant.
+struct PreparationNettoyage
 {
-    if (forme.IsNull() || g_calculsAbandonnes.load() >= 3)
-        return forme;
-    auto entree = std::make_shared<TopoDS_Shape>();
-    auto sortie = std::make_shared<TopoDS_Shape>();
+    TopoDS_Shape                         entree;
+    std::shared_ptr<TopTools_MapOfShape> conserver = std::make_shared<TopTools_MapOfShape>();
+    int                                  inchangees = 0;
+    int                                  total = 0;
+};
+
+PreparationNettoyage preparerNettoyage(const TopoDS_Shape& resultat, const TopoDS_Shape* avant,
+                                       bool planaireSeulement = false)
+{
+    PreparationNettoyage p;
+    std::unique_ptr<BRepBuilderAPI_Copy> copie;
     try
     {
-        BRepBuilderAPI_Copy copie(forme, Standard_True, Standard_False);
-        *entree = copie.Shape();
+        copie.reset(new BRepBuilderAPI_Copy(resultat, Standard_True, Standard_False));
+        p.entree = copie->Shape();
     }
     catch (const Standard_Failure&)
     {
-        *entree = forme;
+        copie.reset();
+        p.entree = resultat;
     }
-    const bool termine = executerAbandonnable(
-        [entree, sortie](const std::shared_ptr<std::atomic<bool>>&) {
-            *sortie = unifierMemeDomaine(*entree, false);
-        },
-        delaiSec, nullptr);
-    if (!termine || sortie->IsNull())
+    // Interrupteur de comparaison : FREETABLE3D_NETTOYAGE_COMPLET=1 désactive le mode local.
+    const bool avecAvant = avant && !avant->IsNull() && !std::getenv("FREETABLE3D_NETTOYAGE_COMPLET");
+    if (!avecAvant && !planaireSeulement)
+        return p;
+    try
     {
-        journalEtirement("nettoyage des faces", "abandonne (trop long)");
-        return forme;
+        TopTools_IndexedMapOfShape facesAvant, facesResultat;
+        if (avecAvant)
+        {
+            TopExp::MapShapes(*avant, TopAbs_FACE, facesAvant);
+            TopExp::MapShapes(resultat, TopAbs_FACE, facesResultat);
+        }
+        TopTools_MapOfShape inchangees; // faces de p.entree
+
+        // Les booléennes recréent souvent toutes les faces (copies) : l'identité des faces ne suffit
+        // pas. Une face est donc aussi reconnue « inchangée » si une face de la pièce d'origine a le
+        // même type de surface et la même boîte englobante (au millième de mm).
+        auto signature = [](const TopoDS_Shape& s) -> std::string {
+            try
+            {
+                const TopoDS_Face f = TopoDS::Face(s);
+                BRepAdaptor_Surface surface(f, Standard_False);
+                Bnd_Box boite;
+                BRepBndLib::Add(f, boite, Standard_False);
+                if (boite.IsVoid())
+                    return std::string();
+                double v[6];
+                boite.Get(v[0], v[1], v[2], v[3], v[4], v[5]);
+                char tampon[160];
+                std::snprintf(tampon, sizeof tampon, "%d|%lld|%lld|%lld|%lld|%lld|%lld",
+                              static_cast<int>(surface.GetType()),
+                              std::llround(v[0] * 1000.0), std::llround(v[1] * 1000.0),
+                              std::llround(v[2] * 1000.0), std::llround(v[3] * 1000.0),
+                              std::llround(v[4] * 1000.0), std::llround(v[5] * 1000.0));
+                return std::string(tampon);
+            }
+            catch (const Standard_Failure&)
+            {
+                return std::string();
+            }
+        };
+        std::unordered_map<std::string, int> signaturesAvant;
+        for (int i = 1; i <= facesAvant.Extent(); ++i)
+        {
+            const std::string s = signature(facesAvant(i));
+            if (!s.empty())
+                ++signaturesAvant[s];
+        }
+
+        for (int i = 1; i <= facesResultat.Extent(); ++i)
+        {
+            const TopoDS_Shape& f = facesResultat(i);
+            ++p.total;
+            if (!facesAvant.Contains(f))
+            {
+                const std::string s = signature(f);
+                auto it = s.empty() ? signaturesAvant.end() : signaturesAvant.find(s);
+                if (it == signaturesAvant.end() || it->second <= 0)
+                    continue;
+                --it->second;
+            }
+            TopoDS_Shape fc = f;
+            if (copie)
+                fc = copie->ModifiedShape(f);
+            if (fc.IsNull())
+                continue;
+            inchangees.Add(fc);
+            ++p.inchangees;
+        }
+        // Mode local utile seulement si une partie (mais pas la totalité) des faces est inchangée.
+        const bool localActif = avecAvant && p.inchangees > 0 && p.inchangees < p.total;
+        if (!localActif && !planaireSeulement)
+            return p; // rien à protéger, ou rien à nettoyer (le nettoyage complet reste inoffensif)
+
+        // « Planaire seulement » (2e tentative) : on ne fusionne que des faces planes entre elles,
+        // ce qui évite les surfaces complexes (B-splines...) qui font s'éterniser le nettoyage.
+        auto nonPlane = [](const TopoDS_Shape& f) {
+            try
+            {
+                return BRepAdaptor_Surface(TopoDS::Face(f), Standard_False).GetType() != GeomAbs_Plane;
+            }
+            catch (const Standard_Failure&)
+            {
+                return true;
+            }
+        };
+        auto tout = [&](const TopTools_ListOfShape& faces) {
+            if (planaireSeulement)
+                for (const TopoDS_Shape& f : faces)
+                    if (nonPlane(f))
+                        return true;
+            if (!localActif)
+                return false;
+            for (const TopoDS_Shape& f : faces)
+                if (!inchangees.Contains(f))
+                    return false;
+            return true;
+        };
+        TopTools_IndexedDataMapOfShapeListOfShape aretes, sommets;
+        TopExp::MapShapesAndAncestors(p.entree, TopAbs_EDGE, TopAbs_FACE, aretes);
+        TopExp::MapShapesAndAncestors(p.entree, TopAbs_VERTEX, TopAbs_FACE, sommets);
+        for (int i = 1; i <= aretes.Extent(); ++i)
+            if (tout(aretes.FindFromIndex(i)))
+                p.conserver->Add(aretes.FindKey(i));
+        for (int i = 1; i <= sommets.Extent(); ++i)
+            if (tout(sommets.FindFromIndex(i)))
+                p.conserver->Add(sommets.FindKey(i));
     }
-    return *sortie;
+    catch (const Standard_Failure&)
+    {
+        p.conserver->Clear();
+    }
+    return p;
+}
+
+// Nettoyage en deux temps : d'abord local (zone modifiée seulement), puis, si ça s'éternise, une
+// seconde tentative qui ne fusionne que les faces planes. `termine` est faux si tout a échoué ;
+// `annule` est vrai si la demande d'annulation est arrivée (le résultat brut est alors rendu).
+TopoDS_Shape nettoyerEnDeuxTemps(const TopoDS_Shape& resultat, const TopoDS_Shape* avant,
+                                 const std::atomic<bool>* annulation, bool& termine, bool& annule)
+{
+    termine = false;
+    annule = false;
+    for (int essai = 0; essai < 2; ++essai)
+    {
+        if (g_calculsAbandonnes.load() >= 3)
+            return resultat;
+        auto prep = std::make_shared<PreparationNettoyage>(
+            preparerNettoyage(resultat, avant, essai == 1));
+        auto sortie = std::make_shared<TopoDS_Shape>();
+        char detail[112];
+        std::snprintf(detail, sizeof detail, "%s : %d faces inchangees sur %d",
+                      essai == 0 ? "local" : "planaire seulement", prep->inchangees, prep->total);
+        journalEtirement("nettoyage", detail);
+        const bool fini = executerAbandonnable(
+            [prep, sortie](const std::shared_ptr<std::atomic<bool>>&) {
+                // Sans concaténation des B-splines : c'est elle qui coince le plus souvent.
+                *sortie = unifierMemeDomaine(prep->entree, false, prep->conserver.get());
+            },
+            4.0, annulation);
+        if (fini && !sortie->IsNull())
+        {
+            termine = true;
+            return *sortie;
+        }
+        if (annulation && annulation->load())
+        {
+            annule = true;
+            return resultat;
+        }
+        journalEtirement("nettoyage des faces", essai == 0 ? "abandonne, 2e tentative" : "abandonne (trop long)");
+    }
+    return resultat;
+}
+
+// Nettoyage des faces (UnifySameDomain) sous surveillance : non interruptible, il peut s'éterniser
+// sur certaines pièces. Il travaille sur une copie, dans un fil que l'on abandonne après `delaiSec` ;
+// dans ce cas la forme est rendue telle quelle (valide, avec quelques faces coplanaires non fusionnées).
+TopoDS_Shape unifierSurveille(const TopoDS_Shape& forme, double /*delaiSec*/ = 8.0,
+                              const TopoDS_Shape* avant = nullptr)
+{
+    if (forme.IsNull())
+        return forme;
+    bool termine = false, annule = false;
+    const TopoDS_Shape r = nettoyerEnDeuxTemps(forme, avant, nullptr, termine, annule);
+    return termine ? r : forme;
 }
 
 class ArretSurDelai : public Message_ProgressIndicator
@@ -669,67 +842,20 @@ TopoDS_Shape nettoyerEtirement(const TopoDS_Shape& forme, const TopoDS_Shape& re
     TopoDS_Shape final = resultat;
     {
         // Le nettoyage (UnifySameDomain) n'est pas interruptible et peut s'éterniser sur certaines
-        // pièces (faces tangentes, courbes B-spline). Il travaille donc dans un fil à part, sur une
-        // copie, et on ne l'attend que quelques secondes : au-delà, on garde le résultat de
-        // l'opération booléenne tel quel (valide, mais avec quelques faces coplanaires non fusionnées).
-        struct Nettoyage
+        // pièces. Il travaille donc dans un fil à part, sur une copie, et on ne l'attend que quelques
+        // secondes : au-delà, on garde le résultat de l'opération booléenne tel quel (valide, mais avec
+        // quelques faces coplanaires non fusionnées). Il est de plus LOCAL : les faces déjà présentes
+        // dans la pièce d'origine ne sont pas retraitées, seule la zone modifiée est nettoyée.
+        bool termine = false, annule = false;
+        const TopoDS_Shape nettoye = nettoyerEnDeuxTemps(resultat, &forme, annulation, termine, annule);
+        if (annule)
         {
-            TopoDS_Shape entree, sortie;
-            bool fini = false;
-            std::mutex verrou;
-            std::condition_variable signal;
-        };
-        auto etat = std::make_shared<Nettoyage>();
-        try
-        {
-            BRepBuilderAPI_Copy copie(resultat, Standard_True, Standard_False);
-            etat->entree = copie.Shape();
+            if (interrompu)
+                *interrompu = true;
+            return forme;
         }
-        catch (const Standard_Failure&)
-        {
-            etat->entree = resultat;
-        }
-        std::thread([etat]() {
-            TopoDS_Shape sortie;
-            try
-            {
-                // Sans concaténation des B-splines : c'est elle qui coince le plus souvent.
-                sortie = unifierMemeDomaine(etat->entree, false);
-            }
-            catch (...)
-            {
-            }
-            std::lock_guard<std::mutex> garde(etat->verrou);
-            etat->sortie = sortie;
-            etat->fini = true;
-            etat->signal.notify_all();
-        }).detach();
-
-        const auto limite = std::chrono::steady_clock::now() + std::chrono::seconds(8);
-        bool termine = false;
-        {
-            std::unique_lock<std::mutex> garde(etat->verrou);
-            while (!(termine = etat->fini))
-            {
-                if (annulation && annulation->load())
-                    break;
-                if (std::chrono::steady_clock::now() >= limite)
-                    break;
-                etat->signal.wait_for(garde, std::chrono::milliseconds(50));
-            }
-            if (termine && !etat->sortie.IsNull())
-                final = etat->sortie;
-        }
-        if (!termine)
-        {
-            journalEtirement("nettoyage des faces", "abandonne (trop long)");
-            if (annulation && annulation->load())
-            {
-                if (interrompu)
-                    *interrompu = true;
-                return forme;
-            }
-        }
+        if (termine)
+            final = nettoye;
     }
 
     journalEtirement("nettoyage des faces", "termine");
@@ -1617,7 +1743,7 @@ bool booleen(const TopoDS_Shape& base, const std::vector<TopoDS_Shape>& outils,
     }
 
     // Fusionne les faces coplanaires issues de l'opération
-    resultat = unifierSurveille(courant);
+    resultat = unifierSurveille(courant, 8.0, &base);
     return !resultat.IsNull();
 }
 
