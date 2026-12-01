@@ -128,7 +128,8 @@ Mesures mesurer(const TopoDS_Shape& forme);
 // Opérations booléennes : la base est combinée successivement avec chaque outil.
 enum class OperationBooleenne { Union, Soustraction, Intersection };
 bool booleen(const TopoDS_Shape& base, const std::vector<TopoDS_Shape>& outils,
-             OperationBooleenne operation, TopoDS_Shape& resultat);
+             OperationBooleenne operation, TopoDS_Shape& resultat,
+             const std::atomic<bool>* annulation = nullptr);
 
 // Arêtes à traiter à partir d'éléments sélectionnés : une arête compte pour elle-même,
 // une face pour toutes ses arêtes. Sans doublon.

@@ -11,6 +11,9 @@
 #include <QCheckBox>
 #include <QSpinBox>
 #include <QLabel>
+#include <atomic>
+#include <thread>
+#include <QKeyEvent>
 #include <QApplication>
 #include <QEventLoop>
 #include <functional>
@@ -78,6 +81,40 @@ struct FinCalcul
 {
     std::function<void()> fin;
     ~FinCalcul() { if (fin) fin(); }
+};
+
+// Filtre d'événements pendant un calcul en fil séparé : l'interface se redessine mais n'accepte
+// ni clic ni frappe ; seule la touche Échap est retenue (demande d'annulation).
+class FiltreAttente : public QObject
+{
+public:
+    explicit FiltreAttente(std::atomic<bool>* annulation) : m_annulation(annulation) {}
+
+    bool eventFilter(QObject*, QEvent* evenement) override
+    {
+        switch (evenement->type())
+        {
+        case QEvent::KeyPress:
+            if (static_cast<QKeyEvent*>(evenement)->key() == Qt::Key_Escape)
+                m_annulation->store(true);
+            return true;
+        case QEvent::KeyRelease:
+        case QEvent::ShortcutOverride:
+        case QEvent::MouseMove:
+        case QEvent::HoverMove:
+        case QEvent::MouseButtonPress:
+        case QEvent::MouseButtonRelease:
+        case QEvent::MouseButtonDblClick:
+        case QEvent::Wheel:
+        case QEvent::Close:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+private:
+    std::atomic<bool>* m_annulation;
 };
 
 class BulleCalcul : public QWidget
@@ -724,6 +761,58 @@ void MainWindow::surDimensionsDemandees(double x, double y, double z)
     rafraichirEnGardantSelection(ids);
 }
 
+// Exécute `travail` dans un fil séparé pendant que l'interface reste vivante (bulle « Calcul en
+// cours… » si ça dure, Échap pour annuler, aucun clic accepté). Retourne le résultat de `travail` ;
+// `annule` est vrai si l'utilisateur a annulé (le résultat est alors à ignorer).
+bool MainWindow::calculerEnFil(const std::function<bool(const std::atomic<bool>&)>& travail, bool& annule)
+{
+    std::atomic<bool> annulation{false};
+    std::atomic<bool> fini{false};
+    bool              reussi = false;
+
+    std::thread fil([&]() {
+        try
+        {
+            reussi = travail(annulation);
+        }
+        catch (...)
+        {
+            reussi = false;
+        }
+        fini.store(true);
+    });
+
+    FiltreAttente filtre(&annulation);
+    qApp->installEventFilter(&filtre);
+    statusBar()->showMessage(tr("Calcul en cours… (Échap pour annuler)"));
+
+    QElapsedTimer depart;
+    depart.start();
+    QEventLoop boucle;
+    QTimer sondage;
+    sondage.setInterval(30);
+    connect(&sondage, &QTimer::timeout, &boucle, [&]() {
+        if (fini.load())
+        {
+            boucle.quit();
+            return;
+        }
+        if (depart.elapsed() > 300 && (!m_etiquetteCalcul || !m_etiquetteCalcul->isVisible()))
+            montrerCalcul(true);
+    });
+    sondage.start();
+    if (!fini.load())
+        boucle.exec();
+    sondage.stop();
+
+    fil.join();
+    qApp->removeEventFilter(&filtre);
+    montrerCalcul(false);
+    statusBar()->clearMessage();
+    annule = annulation.load();
+    return reussi;
+}
+
 void MainWindow::montrerCalcul(bool actif)
 {
     if (!m_etiquetteCalcul)
@@ -781,12 +870,17 @@ void MainWindow::operationBooleenne(modelisation::OperationBooleenne operation)
     }
 
     TopoDS_Shape resultat;
-    m_attenteActive = true;
-    m_debutAttente.start();
-    FinCalcul finCalcul{[this]() { m_attenteActive = false; montrerCalcul(false); }};
-    if (!base || !modelisation::booleen(base->forme, outils, operation, resultat))
+    const TopoDS_Shape formeBase = base ? base->forme : TopoDS_Shape();
+    bool annule = false;
+    const bool reussi = base && calculerEnFil(
+        [&](const std::atomic<bool>& arret) {
+            return modelisation::booleen(formeBase, outils, operation, resultat, &arret);
+        },
+        annule);
+    if (annule)
+        return;
+    if (!reussi)
     {
-        finCalcul.fin(); // bulle masquée avant tout message d'erreur
         QMessageBox::warning(
             this, tr("Combiner des pièces"),
             tr("L'opération n'a donné aucun solide. Vérifiez que les pièces se chevauchent "
@@ -1005,12 +1099,18 @@ void MainWindow::extruderEsquisse()
     TopoDS_Shape resultat;
     const auto type = genre == 1 ? modelisation::OperationBooleenne::Union
                                  : modelisation::OperationBooleenne::Soustraction;
-    m_attenteActive = true;
-    m_debutAttente.start();
-    FinCalcul finCalcul{[this]() { m_attenteActive = false; montrerCalcul(false); }};
-    if (!base || !modelisation::booleen(base->forme, {prisme}, type, resultat))
+    const TopoDS_Shape formeBase = base ? base->forme : TopoDS_Shape();
+    const std::vector<TopoDS_Shape> outilsExtrusion{prisme};
+    bool annule = false;
+    const bool reussi = base && calculerEnFil(
+        [&](const std::atomic<bool>& arret) {
+            return modelisation::booleen(formeBase, outilsExtrusion, type, resultat, &arret);
+        },
+        annule);
+    if (annule)
+        return;
+    if (!reussi)
     {
-        finCalcul.fin(); // bulle masquée avant tout message d'erreur
         QMessageBox::warning(this, tr("Extruder"),
                              tr("L'opération n'a donné aucun solide. Vérifiez que l'extrusion touche la pièce "
                                 "(pour creuser : le sens est opposé à la normale du plan)."));

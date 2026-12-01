@@ -6,6 +6,8 @@
 #include <QList>
 #include <QLockFile>
 #include <memory>
+#include <atomic>
+#include <functional>
 #include <QElapsedTimer>
 #include <QMainWindow>
 
@@ -120,6 +122,7 @@ private:
 
     QString m_chemin;        // fichier .ft3d courant (vide = projet jamais enregistré)
     void montrerCalcul(bool actif);
+    bool calculerEnFil(const std::function<bool(const std::atomic<bool>&)>& travail, bool& annule);
     bool          m_attenteActive = false;
     QElapsedTimer m_debutAttente;
     QWidget* m_etiquetteCalcul = nullptr; // « Calcul en cours… » centré sur la vue 3D

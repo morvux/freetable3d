@@ -615,12 +615,13 @@ TopoDS_Shape nettoyerEnDeuxTemps(const TopoDS_Shape& resultat, const TopoDS_Shap
 // sur certaines pièces. Il travaille sur une copie, dans un fil que l'on abandonne après `delaiSec` ;
 // dans ce cas la forme est rendue telle quelle (valide, avec quelques faces coplanaires non fusionnées).
 TopoDS_Shape unifierSurveille(const TopoDS_Shape& forme, double /*delaiSec*/ = 8.0,
-                              const TopoDS_Shape* avant = nullptr)
+                              const TopoDS_Shape* avant = nullptr,
+                              const std::atomic<bool>* annulation = nullptr)
 {
     if (forme.IsNull())
         return forme;
     bool termine = false, annule = false;
-    const TopoDS_Shape r = nettoyerEnDeuxTemps(forme, avant, nullptr, termine, annule);
+    const TopoDS_Shape r = nettoyerEnDeuxTemps(forme, avant, annulation, termine, annule);
     return termine ? r : forme;
 }
 
@@ -1667,7 +1668,8 @@ TopoDS_Shape redimensionner(const TopoDS_Shape& forme, double nx, double ny, dou
 }
 
 bool booleen(const TopoDS_Shape& base, const std::vector<TopoDS_Shape>& outils,
-             OperationBooleenne operation, TopoDS_Shape& resultat)
+             OperationBooleenne operation, TopoDS_Shape& resultat,
+             const std::atomic<bool>* annulation)
 {
     TopoDS_Shape courant = base;
 
@@ -1729,7 +1731,7 @@ bool booleen(const TopoDS_Shape& base, const std::vector<TopoDS_Shape>& outils,
                         sortie->Nullify();
                     }
                 },
-                25.0, nullptr);
+                25.0, annulation);
             if (!termine)
                 return false; // trop long : abandonné
             suivant = *sortie;
@@ -1743,7 +1745,9 @@ bool booleen(const TopoDS_Shape& base, const std::vector<TopoDS_Shape>& outils,
     }
 
     // Fusionne les faces coplanaires issues de l'opération
-    resultat = unifierSurveille(courant, 8.0, &base);
+    if (annulation && annulation->load())
+        return false;
+    resultat = unifierSurveille(courant, 8.0, &base, annulation);
     return !resultat.IsNull();
 }
 
