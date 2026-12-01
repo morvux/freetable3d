@@ -52,6 +52,9 @@ add_executable(freetable3d
     src/MainWindow.cpp
     src/ViewerWidget.h
     src/ViewerWidget.cpp
+    src/ViewerWidgetEtirement.cpp
+    src/ViewerWidgetEsquisse.cpp
+    src/ViewerWidgetMesure.cpp
     src/DialogueDimensions.h
     src/DialogueDimensions.cpp
     src/DialogueTransformation.h
