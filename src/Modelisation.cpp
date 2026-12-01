@@ -33,6 +33,16 @@
 #include <mutex>
 #include <thread>
 #include <memory>
+#include <cstring>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #include <string>
 #include <unordered_map>
 #include <BRepBuilderAPI_Copy.hxx>
@@ -373,20 +383,65 @@ std::thread::id       g_filRappel;
 // `annulation` passe à true). Retourne true si le travail a fini à temps. Sinon le fil est abandonné :
 // il continue en arrière-plan, mais on lui demande de s'arrêter (drapeau `arretInterne`, que
 // `travail` doit surveiller) et il ne touche plus à rien qui appartienne à l'appelant.
+struct EtatCalcul
+{
+    std::mutex              verrou;
+    std::condition_variable signal;
+    bool                    fini = false;
+    bool                    abandonne = false;
+    bool                    plante = false; // le fil a fait une faute d'accès mémoire (contenue)
+};
+
+// État du calcul que le fil courant exécute (nul hors d'un calcul surveillé).
+thread_local EtatCalcul* g_etatCourant = nullptr;
+
+#ifdef _WIN32
+// Une faute d'accès mémoire à l'intérieur d'OpenCascade (géométrie dégénérée, pièce « farfelue »)
+// n'est pas une exception C++ : elle tuerait tout le logiciel. Si elle survient dans un fil de calcul
+// surveillé, on note l'échec de ce calcul et on arrête seulement ce fil ; le logiciel continue.
+LONG WINAPI gardeCalculs(EXCEPTION_POINTERS* info)
+{
+    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !g_etatCourant)
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    EtatCalcul* etat = g_etatCourant;
+    g_etatCourant = nullptr;
+    {
+        HMODULE module = nullptr;
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<LPCSTR>(info->ExceptionRecord->ExceptionAddress), &module);
+        char nom[MAX_PATH] = "?";
+        if (module)
+            GetModuleFileNameA(module, nom, MAX_PATH);
+        const char* court = std::strrchr(nom, '\\');
+        std::fprintf(stderr, "[PLANTAGE CONTENU] faute d'acces memoire dans un calcul (%s + 0x%llx) : calcul abandonne\n",
+                     court ? court + 1 : nom,
+                     static_cast<unsigned long long>(static_cast<char*>(info->ExceptionRecord->ExceptionAddress)
+                                                     - reinterpret_cast<char*>(module)));
+    }
+    bool etaitAbandonne = false;
+    {
+        std::lock_guard<std::mutex> garde(etat->verrou);
+        etat->fini = true;
+        etat->plante = true;
+        etaitAbandonne = etat->abandonne;
+    }
+    etat->signal.notify_all();
+    if (etaitAbandonne)
+        --g_calculsAbandonnes;
+    ExitThread(1);
+    return EXCEPTION_CONTINUE_SEARCH; // jamais atteint
+}
+#endif
+
 bool executerAbandonnable(std::function<void(const std::shared_ptr<std::atomic<bool>>&)> travail,
                           double delaiSec, const std::atomic<bool>* annulation)
 {
-    struct Etat
-    {
-        std::mutex              verrou;
-        std::condition_variable signal;
-        bool                    fini = false;
-        bool                    abandonne = false;
-    };
-    auto etat = std::make_shared<Etat>();
+    auto etat = std::make_shared<EtatCalcul>();
     auto arretInterne = std::make_shared<std::atomic<bool>>(false);
 
     std::thread([etat, arretInterne, travail]() {
+        g_etatCourant = etat.get();
         try
         {
             travail(arretInterne);
@@ -394,6 +449,7 @@ bool executerAbandonnable(std::function<void(const std::shared_ptr<std::atomic<b
         catch (...)
         {
         }
+        g_etatCourant = nullptr;
         bool etaitAbandonne = false;
         {
             std::lock_guard<std::mutex> garde(etat->verrou);
@@ -423,7 +479,7 @@ bool executerAbandonnable(std::function<void(const std::shared_ptr<std::atomic<b
         }
     }
     if (etat->fini)
-        return true;
+        return !etat->plante; // un calcul planté (contenu) compte comme un échec, pas comme un abandon
     etat->abandonne = true;
     ++g_calculsAbandonnes;
     arretInterne->store(true);
@@ -826,6 +882,18 @@ TopoDS_Shape etirerFace(const TopoDS_Shape& forme, const TopoDS_Shape& face, dou
 
 // Deuxième moitié de l'étirement : fusion des faces coplanaires et vérification du résultat brut
 // de l'opération booléenne. Séparée pour pouvoir la refaire seule sur un aperçu déjà calculé.
+void activerProtectionCalculs()
+{
+#ifdef _WIN32
+    static bool fait = false;
+    if (!fait)
+    {
+        fait = true;
+        AddVectoredExceptionHandler(1, gardeCalculs);
+    }
+#endif
+}
+
 void definirRappelAttente(std::function<void()> rappel)
 {
     g_rappelAttente = std::move(rappel);

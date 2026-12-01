@@ -52,6 +52,10 @@ void journalEtirement(const char* etape, const char* detail);
 // et à afficher « Calcul en cours… ».
 void definirRappelAttente(std::function<void()> rappel);
 
+// Windows : une faute d'accès mémoire dans OpenCascade pendant un calcul surveillé fait échouer ce
+// calcul au lieu de fermer le logiciel. À appeler une fois au démarrage (sans effet ailleurs).
+void activerProtectionCalculs();
+
 // « Presser-tirer » : déplace une face plane le long de sa normale.
 // distance > 0 : la pièce s'allonge vers l'extérieur ; distance < 0 : la face rentre
 // dans la pièce. Retourne la forme inchangée si l'opération échoue.

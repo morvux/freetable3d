@@ -86,6 +86,12 @@ if(WIN32)
     enable_language(RC)
     set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} -I${CMAKE_SOURCE_DIR}/packaging/windows")
     target_sources(freetable3d PRIVATE packaging/windows/freetable3d.rc)
+    # Pile de 32 Mo (1 Mo par défaut sous Windows, contre 8 Mo sous Linux) : OpenCascade appelle
+    # des fonctions très récursives (booléennes, fusion de faces) qui la dépassent sur les pièces
+    # complexes. Cette taille s'applique aussi aux fils de calcul.
+    if(MINGW)
+        target_link_options(freetable3d PRIVATE -Wl,--stack,33554432)
+    endif()
 endif()
 
 # Numéro de version, affiché dans « À propos »

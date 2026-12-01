@@ -9,16 +9,74 @@
 #include <QtGlobal>
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
+#include <string>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include <Standard_Failure.hxx>
 
 #include "Icones.h"
+#include "Modelisation.h"
 #include "Traduction.h"
 #include "MainWindow.h"
 
 namespace
 {
+
+#ifdef _WIN32
+// Sous Windows, une application graphique n'a pas de console : tout ce qui est écrit sur la sortie
+// d'erreur (messages, journal de diagnostic, rapport de plantage) va dans %TEMP%\freetable3d.log.
+LONG WINAPI gestionnairePlantage(EXCEPTION_POINTERS* info)
+{
+    std::fprintf(stderr, "\n[PLANTAGE] code 0x%08lX a l'adresse %p\n",
+                 static_cast<unsigned long>(info->ExceptionRecord->ExceptionCode),
+                 info->ExceptionRecord->ExceptionAddress);
+    void*        pile[48];
+    const USHORT n = CaptureStackBackTrace(0, 48, pile, nullptr);
+    for (USHORT i = 0; i < n; ++i)
+    {
+        HMODULE module = nullptr;
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                               | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<LPCSTR>(pile[i]), &module);
+        char nom[MAX_PATH] = "?";
+        if (module)
+            GetModuleFileNameA(module, nom, MAX_PATH);
+        const char* court = std::strrchr(nom, '\\');
+        std::fprintf(stderr, "  #%u %p  %s + 0x%llx\n", static_cast<unsigned>(i), pile[i],
+                     court ? court + 1 : nom,
+                     static_cast<unsigned long long>(static_cast<char*>(pile[i])
+                                                     - reinterpret_cast<char*>(module)));
+    }
+    std::fflush(stderr);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+void preparerJournalWindows()
+{
+    const char*       temp = std::getenv("TEMP");
+    const std::string chemin = std::string(temp ? temp : ".") + "\\freetable3d.log";
+    // Fichier limité : au-delà de 1 Mo, on repart de zéro
+    if (FILE* f = std::fopen(chemin.c_str(), "rb"))
+    {
+        std::fseek(f, 0, SEEK_END);
+        const long taille = std::ftell(f);
+        std::fclose(f);
+        if (taille > 1000000)
+            std::remove(chemin.c_str());
+    }
+    if (std::freopen(chemin.c_str(), "a", stderr))
+        std::setvbuf(stderr, nullptr, _IONBF, 0);
+    std::fprintf(stderr, "\n=== FreeTable3D %s ===\n", FREETABLE3D_VERSION);
+    SetUnhandledExceptionFilter(gestionnairePlantage);
+    modelisation::activerProtectionCalculs();
+}
+#endif
 
 // Thème sombre cohérent avec la vue 3D ; l'orange est la couleur de sélection du logiciel.
 void appliquerTheme(QApplication& application)
@@ -134,6 +192,9 @@ private:
 
 int main(int argc, char* argv[])
 {
+#ifdef _WIN32
+    preparerJournalWindows();
+#endif
 #ifdef Q_OS_LINUX
     // Xw_Window d'OpenCascade a besoin d'une fenêtre X11, y compris sous Wayland.
     qputenv("QT_QPA_PLATFORM", "xcb");
