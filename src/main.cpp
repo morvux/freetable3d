@@ -134,6 +134,11 @@ void appliquerTheme(QApplication& application)
         QDoubleSpinBox, QSpinBox, QComboBox, QLineEdit { background: #1b1f25; border: 1px solid #3b434f; border-radius: 5px; padding: 3px 6px; }
         QDoubleSpinBox:focus, QSpinBox:focus, QComboBox:focus, QLineEdit:focus { border-color: #ff8a3d; }
         QDoubleSpinBox:disabled { color: #6c7480; background: #22262d; }
+        QComboBox { combobox-popup: 0; }
+        QComboBox QAbstractItemView { background: #2c323b; color: #e3e8ef; border: 1px solid #14171b; selection-background-color: #ff8a3d; selection-color: #14161a; outline: 0; }
+        QComboBox QAbstractItemView::item { padding: 4px 8px; min-height: 22px; color: #e3e8ef; }
+        QComboBox QAbstractItemView::item:hover { background: #3a424e; color: #e3e8ef; }
+        QComboBox QAbstractItemView::item:selected { background: #ff8a3d; color: #14161a; }
         QListWidget { background: #1b1f25; border: none; padding: 4px; }
         QListWidget::item { padding: 5px 8px; border-radius: 4px; }
         QListWidget::item:selected { background: #ff8a3d; color: #14161a; }
