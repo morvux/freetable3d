@@ -80,6 +80,11 @@ TopoDS_Shape nettoyerEtirement(const TopoDS_Shape& forme, const TopoDS_Shape& re
 // (sur le plateau d'impression).
 TopoDS_Shape poserSurPlateau(const TopoDS_Shape& forme);
 
+// Translation qui amène le centre (X, Y) de la boîte englobante de l'ensemble des formes au centre
+// du plateau (0, 0) et son point le plus bas sur le plateau (Z = 0). Les positions relatives des
+// formes sont conservées. Identité si aucune forme n'a de boîte valide.
+gp_Trsf translationVersPlateau(const std::vector<TopoDS_Shape>& formes);
+
 // Fait pivoter la forme pour que la face plane donnée (qui doit lui appartenir) soit
 // dirigée vers le bas, puis la pose sur le plateau. Inchangée si la face n'est pas plane.
 TopoDS_Shape poserFaceAPlat(const TopoDS_Shape& forme, const TopoDS_Shape& face);

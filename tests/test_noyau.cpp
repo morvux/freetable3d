@@ -6,6 +6,7 @@
 //
 // Chaque test affiche OK ou ÉCHEC ; le programme rend un code d'erreur non nul s'il y a un échec.
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -18,10 +19,12 @@
 #include <vector>
 
 #include <Standard_Failure.hxx>
+#include <BRepBuilderAPI_Transform.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Face.hxx>
 #include <gp_Pnt.hxx>
+#include <gp_Trsf.hxx>
 #include <gp_Vec.hxx>
 
 #include "../src/AncragesMesure.h"
@@ -589,6 +592,154 @@ void testAnnulationBooleen()
     PROCHE(volumeDe(r), 1500.0, 1e-3);
 }
 
+// Boîte englobante d'une forme (aide pour les tests de centrage)
+modelisation::Mesures boiteDe(const TopoDS_Shape& forme)
+{
+    return modelisation::mesurer(forme);
+}
+
+TopoDS_Shape deplacerAvec(const TopoDS_Shape& forme, const gp_Trsf& t)
+{
+    return BRepBuilderAPI_Transform(forme, t, true).Shape();
+}
+
+// Centrage sur le plateau à la création : centre X/Y sur (0, 0), base à Z = 0, forme inchangée.
+void testCentrageCreation()
+{
+    const TopoDS_Shape formes[] = {
+        modelisation::creerCube(20.0, 10.0, 5.0, 30.0, -20.0, 15.0),
+        modelisation::creerCylindre(6.0, 12.0, -50.0, 40.0, -3.0),
+        modelisation::creerSphere(7.0, 11.0, 22.0, 9.0),
+    };
+    for (const TopoDS_Shape& f : formes)
+    {
+        const modelisation::Mesures avant = boiteDe(f);
+        const TopoDS_Shape          c     = deplacerAvec(f, modelisation::translationVersPlateau({f}));
+        const modelisation::Mesures apres = boiteDe(c);
+        VERIF(apres.boiteValide);
+        PROCHE((apres.xmin + apres.xmax) / 2.0, 0.0, 1e-5);
+        PROCHE((apres.ymin + apres.ymax) / 2.0, 0.0, 1e-5);
+        PROCHE(apres.zmin, 0.0, 1e-5);
+        // Aucune déformation ni rotation : mêmes dimensions et même volume
+        PROCHE(apres.xmax - apres.xmin, avant.xmax - avant.xmin, 1e-5);
+        PROCHE(apres.ymax - apres.ymin, avant.ymax - avant.ymin, 1e-5);
+        PROCHE(apres.zmax - apres.zmin, avant.zmax - avant.zmin, 1e-5);
+        PROCHE(volumeDe(c), volumeDe(f), 1e-3);
+        VERIF(modelisation::verifier(c).valide);
+    }
+
+    // Déjà centrée et posée : la translation ne bouge rien
+    const TopoDS_Shape deja = modelisation::creerCube(10.0, 10.0, 10.0, -5.0, -5.0, 0.0);
+    const gp_Trsf      t    = modelisation::translationVersPlateau({deja});
+    // (la boîte englobante d'OpenCascade est élargie d'environ 1e-7 mm : tolérance en conséquence)
+    PROCHE(t.TranslationPart().X(), 0.0, 1e-5);
+    PROCHE(t.TranslationPart().Y(), 0.0, 1e-5);
+    PROCHE(t.TranslationPart().Z(), 0.0, 1e-5);
+
+    // Aucune forme : identité, sans erreur
+    const gp_Trsf vide = modelisation::translationVersPlateau({});
+    PROCHE(vide.TranslationPart().Modulus(), 0.0, 1e-12);
+}
+
+// Centrage d'un groupe (import) : l'ensemble est centré, les positions relatives sont conservées.
+void testCentrageGroupe()
+{
+    const TopoDS_Shape a = modelisation::creerCube(10.0, 10.0, 10.0, 100.0, 50.0, 8.0);
+    const TopoDS_Shape b = modelisation::creerCube(20.0, 5.0, 4.0, 140.0, 70.0, 20.0);
+    const gp_Trsf      t = modelisation::translationVersPlateau({a, b});
+    const TopoDS_Shape ca = deplacerAvec(a, t);
+    const TopoDS_Shape cb = deplacerAvec(b, t);
+
+    const modelisation::Mesures ma = boiteDe(ca), mb = boiteDe(cb);
+    const double xmin = std::min(ma.xmin, mb.xmin), xmax = std::max(ma.xmax, mb.xmax);
+    const double ymin = std::min(ma.ymin, mb.ymin), ymax = std::max(ma.ymax, mb.ymax);
+    const double zmin = std::min(ma.zmin, mb.zmin);
+    PROCHE((xmin + xmax) / 2.0, 0.0, 1e-5);
+    PROCHE((ymin + ymax) / 2.0, 0.0, 1e-5);
+    PROCHE(zmin, 0.0, 1e-5);
+
+    // Écarts entre les deux pièces identiques avant et après
+    const modelisation::Mesures oa = boiteDe(a), ob = boiteDe(b);
+    PROCHE(mb.xmin - ma.xmin, ob.xmin - oa.xmin, 1e-5);
+    PROCHE(mb.ymin - ma.ymin, ob.ymin - oa.ymin, 1e-5);
+    PROCHE(mb.zmin - ma.zmin, ob.zmin - oa.zmin, 1e-5);
+}
+
+// Aller-retour STEP : une pièce asymétrique exportée puis réimportée garde son orientation, ses
+// dimensions, son volume et son nom ; le centrage ne change que la position.
+void testAllerRetourStepCentre()
+{
+    // Pièce dissymétrique (L) décalée loin de l'origine, avec un perçage sur un seul côté
+    TopoDS_Shape base = modelisation::creerCube(40.0, 20.0, 10.0, 60.0, 35.0, 12.0);
+    TopoDS_Shape bras = modelisation::creerCube(10.0, 20.0, 30.0, 60.0, 35.0, 22.0);
+    TopoDS_Shape piece;
+    VERIF(modelisation::booleen(base, {bras}, modelisation::OperationBooleenne::Union, piece));
+    const modelisation::Mesures avant = boiteDe(piece);
+
+    const std::string step = fichierTemporaire("ft3d_test_centrage.step");
+    VERIF(modelisation::exporterSTEP({piece}, {"Piece en L"}, step));
+
+    std::vector<modelisation::PieceImportee> relues;
+    VERIF(modelisation::importerSTEP(step, relues));
+    VERIF(relues.size() == 1);
+    if (relues.size() == 1)
+    {
+        VERIF(relues[0].nom == "Piece en L");
+
+        // Sans centrage : exactement la même pièce, au même endroit et dans la même orientation
+        const modelisation::Mesures brut = boiteDe(relues[0].forme);
+        PROCHE(brut.xmin, avant.xmin, 1e-4);
+        PROCHE(brut.xmax, avant.xmax, 1e-4);
+        PROCHE(brut.ymin, avant.ymin, 1e-4);
+        PROCHE(brut.ymax, avant.ymax, 1e-4);
+        PROCHE(brut.zmin, avant.zmin, 1e-4);
+        PROCHE(brut.zmax, avant.zmax, 1e-4);
+        PROCHE(volumeDe(relues[0].forme), volumeDe(piece), 1e-2);
+
+        // Avec centrage : mêmes dimensions, centrée sur la table, posée dessus
+        const TopoDS_Shape          c = deplacerAvec(relues[0].forme, modelisation::translationVersPlateau({relues[0].forme}));
+        const modelisation::Mesures m = boiteDe(c);
+        PROCHE((m.xmin + m.xmax) / 2.0, 0.0, 1e-4);
+        PROCHE((m.ymin + m.ymax) / 2.0, 0.0, 1e-4);
+        PROCHE(m.zmin, 0.0, 1e-4);
+        PROCHE(m.xmax - m.xmin, avant.xmax - avant.xmin, 1e-4);
+        PROCHE(m.ymax - m.ymin, avant.ymax - avant.ymin, 1e-4);
+        PROCHE(m.zmax - m.zmin, avant.zmax - avant.zmin, 1e-4);
+        PROCHE(volumeDe(c), volumeDe(piece), 1e-2);
+        VERIF(modelisation::verifier(c).valide);
+    }
+    std::filesystem::remove(step);
+}
+
+// Import de plusieurs pièces : noms conservés, positions relatives conservées après centrage.
+void testImportPlusieursPieces()
+{
+    const TopoDS_Shape a = modelisation::creerCube(10.0, 10.0, 10.0, 200.0, 0.0, 0.0);
+    const TopoDS_Shape b = modelisation::creerCylindre(5.0, 15.0, 230.0, 10.0, 0.0);
+    const std::string  step = fichierTemporaire("ft3d_test_groupe.step");
+    VERIF(modelisation::exporterSTEP({a, b}, {"Cube A", "Cylindre B"}, step));
+
+    std::vector<modelisation::PieceImportee> relues;
+    VERIF(modelisation::importerSTEP(step, relues));
+    VERIF(relues.size() == 2);
+    if (relues.size() == 2)
+    {
+        VERIF(relues[0].nom == "Cube A");
+        VERIF(relues[1].nom == "Cylindre B");
+
+        std::vector<TopoDS_Shape> formes{relues[0].forme, relues[1].forme};
+        const gp_Trsf             t = modelisation::translationVersPlateau(formes);
+        const modelisation::Mesures m0 = boiteDe(deplacerAvec(formes[0], t));
+        const modelisation::Mesures m1 = boiteDe(deplacerAvec(formes[1], t));
+        PROCHE((std::min(m0.xmin, m1.xmin) + std::max(m0.xmax, m1.xmax)) / 2.0, 0.0, 1e-4);
+        PROCHE((std::min(m0.ymin, m1.ymin) + std::max(m0.ymax, m1.ymax)) / 2.0, 0.0, 1e-4);
+        PROCHE(std::min(m0.zmin, m1.zmin), 0.0, 1e-4);
+        // Centre du cube (x = 205) et axe du cylindre (x = 230) : 25 mm d'écart, inchangé
+        PROCHE((m1.xmin + m1.xmax) / 2.0 - (m0.xmin + m0.xmax) / 2.0, 25.0, 1e-4);
+    }
+    std::filesystem::remove(step);
+}
+
 struct Test
 {
     const char* nom;
@@ -618,6 +769,10 @@ int main()
         {"extrusion négative (poche)", testExtrusionNegative},
         {"scénario import STEP, étirements, poche", testScenarioImportEtirementsPoche},
         {"annulation d'une booléenne", testAnnulationBooleen},
+        {"centrage sur le plateau (création)", testCentrageCreation},
+        {"centrage d'un groupe de pièces (import)", testCentrageGroupe},
+        {"aller-retour STEP : orientation et centrage", testAllerRetourStepCentre},
+        {"import STEP de plusieurs pièces", testImportPlusieursPieces},
     };
 
     int testsEnEchec = 0;

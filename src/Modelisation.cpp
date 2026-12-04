@@ -969,6 +969,28 @@ TopoDS_Shape poserSurPlateau(const TopoDS_Shape& forme)
     return operation.Shape();
 }
 
+gp_Trsf translationVersPlateau(const std::vector<TopoDS_Shape>& formes)
+{
+    double xmin = 1e300, ymin = 1e300, zmin = 1e300, xmax = -1e300, ymax = -1e300;
+    bool   valide = false;
+    for (const TopoDS_Shape& forme : formes)
+    {
+        const Mesures m = mesurer(forme);
+        if (!m.boiteValide)
+            continue;
+        valide = true;
+        xmin = std::min(xmin, m.xmin);
+        xmax = std::max(xmax, m.xmax);
+        ymin = std::min(ymin, m.ymin);
+        ymax = std::max(ymax, m.ymax);
+        zmin = std::min(zmin, m.zmin);
+    }
+    gp_Trsf t;
+    if (valide)
+        t.SetTranslation(gp_Vec(-(xmin + xmax) / 2.0, -(ymin + ymax) / 2.0, -zmin));
+    return t;
+}
+
 namespace
 {
 

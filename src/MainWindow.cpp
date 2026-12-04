@@ -6,6 +6,11 @@
 #include <QAction>
 #include <QCoreApplication>
 #include <QActionGroup>
+#include <gp_Ax1.hxx>
+#include <gp_Dir.hxx>
+#include <gp_Pnt.hxx>
+#include <gp_Trsf.hxx>
+#include <gp_Vec.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <memory>
 #include <QCheckBox>
@@ -1763,7 +1768,10 @@ void MainWindow::creerCube()
         return;
 
     const QVector<double> v = dialogue.valeurs();
-    ajouterPiece(modelisation::creerCube(v[0], v[1], v[2], v[3], v[4], v[5]), tr("Cube"));
+    TopoDS_Shape          forme = modelisation::creerCube(v[0], v[1], v[2], v[3], v[4], v[5]);
+    if (dialogue.centrer())
+        forme = BRepBuilderAPI_Transform(forme, modelisation::translationVersPlateau({forme}), true).Shape();
+    ajouterPiece(forme, tr("Cube"));
 }
 
 void MainWindow::creerCylindre()
@@ -1775,7 +1783,10 @@ void MainWindow::creerCylindre()
         return;
 
     const QVector<double> v = dialogue.valeurs();
-    ajouterPiece(modelisation::creerCylindre(v[0], v[1], v[2], v[3], v[4]), tr("Cylindre"));
+    TopoDS_Shape          forme = modelisation::creerCylindre(v[0], v[1], v[2], v[3], v[4]);
+    if (dialogue.centrer())
+        forme = BRepBuilderAPI_Transform(forme, modelisation::translationVersPlateau({forme}), true).Shape();
+    ajouterPiece(forme, tr("Cylindre"));
 }
 
 void MainWindow::creerSphere()
@@ -1787,7 +1798,10 @@ void MainWindow::creerSphere()
         return;
 
     const QVector<double> v = dialogue.valeurs();
-    ajouterPiece(modelisation::creerSphere(v[0], v[1], v[2], v[3]), tr("Sphère"));
+    TopoDS_Shape          forme = modelisation::creerSphere(v[0], v[1], v[2], v[3]);
+    if (dialogue.centrer())
+        forme = BRepBuilderAPI_Transform(forme, modelisation::translationVersPlateau({forme}), true).Shape();
+    ajouterPiece(forme, tr("Sphère"));
 }
 
 void MainWindow::supprimerSelection()
@@ -2300,9 +2314,14 @@ void MainWindow::importerSTEP()
         return;
     }
     // Un objet par pièce du fichier (assemblages éclatés), avec son nom d'origine
-    std::vector<std::pair<TopoDS_Shape, std::string>> nouvelles;
+    // L'ensemble importé est centré sur le plateau et posé dessus (positions relatives conservées)
+    std::vector<TopoDS_Shape> formes;
     for (const modelisation::PieceImportee& piece : pieces)
-        nouvelles.emplace_back(piece.forme, piece.nom);
+        formes.push_back(piece.forme);
+    const gp_Trsf versPlateau = modelisation::translationVersPlateau(formes);
+    std::vector<std::pair<TopoDS_Shape, std::string>> nouvelles;
+    for (size_t i = 0; i < pieces.size(); ++i)
+        nouvelles.emplace_back(BRepBuilderAPI_Transform(formes[i], versPlateau, true).Shape(), pieces[i].nom);
     m_document.ajouterPieces(nouvelles, tr("Import").toStdString());
     rafraichir();
     m_vue->recadrer();

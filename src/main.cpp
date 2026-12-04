@@ -4,7 +4,13 @@
 #include <QMessageBox>
 #include <QColor>
 #include <QIcon>
+#include <QElapsedTimer>
+#include <QPainter>
+#include <QPainterPath>
 #include <QPalette>
+#include <QPixmap>
+#include <QSplashScreen>
+#include <QThread>
 #include <QStyleFactory>
 #include <QtGlobal>
 
@@ -219,8 +225,59 @@ int main(int argc, char* argv[])
     traduction::installer(application);
     appliquerTheme(application);
 
+    // Écran de démarrage : le logo reste affiché au moins 2 s avant l'ouverture de la fenêtre
+    QElapsedTimer     chronoDemarrage;
+    QSplashScreen*    accueil = nullptr;
+    chronoDemarrage.start();
+    {
+        const QPixmap logo(QStringLiteral(":/icone.png"));
+        if (!logo.isNull())
+        {
+            QPixmap fond(380, 420);
+            fond.fill(Qt::transparent);
+            QPainter p(&fond);
+            p.setRenderHint(QPainter::Antialiasing);
+            p.setRenderHint(QPainter::SmoothPixmapTransform);
+            // Carte à coins arrondis
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(24, 26, 31));
+            p.drawRoundedRect(fond.rect(), 36, 36);
+            // Logo à coins arrondis
+            QPainterPath masque;
+            masque.addRoundedRect(QRectF(46, 24, 288, 288), 56, 56);
+            p.save();
+            p.setClipPath(masque);
+            p.drawPixmap(46, 24, logo.scaled(288, 288, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+            p.restore();
+            p.setPen(QColor(230, 232, 236));
+            QFont police = p.font();
+            police.setPointSize(22);
+            police.setBold(true);
+            p.setFont(police);
+            p.drawText(QRect(0, 330, fond.width(), 50), Qt::AlignCenter, QStringLiteral("FreeTable3D"));
+            p.end();
+            accueil = new QSplashScreen(fond, Qt::WindowStaysOnTopHint | Qt::FramelessWindowHint);
+            accueil->setAttribute(Qt::WA_TranslucentBackground);
+            accueil->show();
+            application.processEvents();
+        }
+    }
+
     MainWindow fenetre;
-    fenetre.show();
+
+    if (accueil)
+    {
+        while (chronoDemarrage.elapsed() < 2000)
+        {
+            application.processEvents();
+            QThread::msleep(10);
+        }
+        fenetre.show();
+        accueil->finish(&fenetre);
+        delete accueil;
+    }
+    else
+        fenetre.show();
 
     return application.exec();
 }
