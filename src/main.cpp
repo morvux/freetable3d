@@ -249,12 +249,14 @@ int main(int argc, char* argv[])
             p.setClipPath(masque);
             p.drawPixmap(46, 24, logo.scaled(288, 288, Qt::KeepAspectRatio, Qt::SmoothTransformation));
             p.restore();
-            p.setPen(QColor(230, 232, 236));
+            // Mention discrète sous le logo : petite, non grasse, gris atténué
+            p.setPen(QColor(140, 145, 155));
             QFont police = p.font();
-            police.setPointSize(22);
-            police.setBold(true);
+            police.setPointSize(10);
+            police.setBold(false);
+            police.setLetterSpacing(QFont::AbsoluteSpacing, 1.0);
             p.setFont(police);
-            p.drawText(QRect(0, 330, fond.width(), 50), Qt::AlignCenter, QStringLiteral("FreeTable3D"));
+            p.drawText(QRect(0, 335, fond.width(), 30), Qt::AlignCenter, QStringLiteral("Powered for LINUX"));
             p.end();
             accueil = new QSplashScreen(fond, Qt::WindowStaysOnTopHint | Qt::FramelessWindowHint);
             accueil->setAttribute(Qt::WA_TranslucentBackground);
